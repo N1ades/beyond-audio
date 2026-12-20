@@ -1,0 +1,56 @@
+[package]
+name = "beyond-audio"
+version = "0.1.0"
+edition = "2024"
+description = "Native Windows Liquid Glass tray utility that automatically gates Bigscreen Beyond audio devices based on real-time worn/proximity detection"
+license = "MIT"
+repository = "https://github.com/N1ades/beyond-audio"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+arboard = { version = "3", default-features = false }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+windows-core = { version = "0.62.2", default-features = false }
+windows-collections = "=0.3.2"
+windows = { version = "0.62.2", default-features = false, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Effects",
+    "System",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_ViewManagement",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
