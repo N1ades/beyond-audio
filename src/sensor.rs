@@ -705,10 +705,11 @@ struct VrSystemFnTable022 {
     _unused_21_26: [*const c_void; 6],
     get_string_tracked_device_property:
         unsafe extern "system" fn(u32, u32, *mut c_char, u32, *mut i32) -> u32,
+    _unused_28: *const c_void,
+    poll_next_event: unsafe extern "system" fn(*mut u8, u32) -> bool,
 }
 
 struct OpenVrSession {
-    dll: *mut c_void,
     shutdown: unsafe extern "C" fn(),
     system: *const VrSystemFnTable022,
     vrserver: ProcessWatch,
@@ -718,17 +719,32 @@ struct OpenVrSession {
 
 unsafe impl Send for OpenVrSession {}
 
+/// Cached `openvr_api.dll` module handle — kept loaded once mapped so internal OpenVR
+/// pipe tear-down threads never race against `FreeLibrary` after `VR_ShutdownInternal`.
+static OPENVR_DLL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn load_openvr_dll() -> Option<*mut c_void> {
+    if let Some(&cached) = OPENVR_DLL.get() {
+        return (cached != 0).then_some(cached as *mut c_void);
+    }
+    let dll_path = startup::steamvr_runtime_dll()?;
+    let wide: Vec<u16> = dll_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dll = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x1100) };
+    if dll.is_null() {
+        return None;
+    }
+    let _ = OPENVR_DLL.set(dll as usize);
+    Some(dll)
+}
+
 impl OpenVrSession {
     fn try_attach() -> Option<Self> {
         let pid = startup::process_id("vrserver.exe")?;
+        // Do not attach while SteamVR is already tearing down (vrmonitor gone).
+        let _ = startup::process_id("vrmonitor.exe")?;
         let vrserver = ProcessWatch::for_pid(pid).ok()?;
-        let dll_path = startup::steamvr_runtime_dll()?;
-        let wide: Vec<u16> = dll_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dll = load_openvr_dll()?;
         unsafe {
-            let dll = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0x1100);
-            if dll.is_null() {
-                return None;
-            }
             type InitFn = unsafe extern "C" fn(*mut i32, i32) -> u32;
             type ShutdownFn = unsafe extern "C" fn();
             type GetIfaceFn = unsafe extern "C" fn(*const c_char, *mut i32) -> *const c_void;
@@ -736,7 +752,6 @@ impl OpenVrSession {
             let p_shut = GetProcAddress(dll, c"VR_ShutdownInternal".as_ptr());
             let p_get = GetProcAddress(dll, c"VR_GetGenericInterface".as_ptr());
             if p_init.is_null() || p_shut.is_null() || p_get.is_null() {
-                FreeLibrary(dll);
                 return None;
             }
             let init: InitFn = std::mem::transmute(p_init);
@@ -747,20 +762,17 @@ impl OpenVrSession {
             // VRApplication_Background = 3 (attaches to running SteamVR without launching it)
             init(&mut err, 3);
             if err != 0 {
-                FreeLibrary(dll);
                 return None;
             }
             let ptr = get_iface(c"FnTable:IVRSystem_022".as_ptr(), &mut err);
             if ptr.is_null() || err != 0 {
                 shutdown();
-                FreeLibrary(dll);
                 return None;
             }
             let system = ptr.cast::<VrSystemFnTable022>();
             let model = Self::read_string_prop(&*system, 0, 1001);
             let serial = Self::read_string_prop(&*system, 0, 1002);
             Some(Self {
-                dll,
                 shutdown,
                 system,
                 vrserver,
@@ -790,17 +802,32 @@ impl OpenVrSession {
             .unwrap_or_default()
     }
 
-    fn poll(&self) -> Option<OpenVrActivity> {
+    /// Polls HMD activity and drains the OpenVR event queue.
+    /// Returns `Err(())` if SteamVR sent `VREvent_Quit` (`700..=705`) so the caller detaches
+    /// immediately before `vrserver.exe`'s 5-second `Kill process` timeout fires!
+    fn poll(&self) -> Result<OpenVrActivity, ()> {
         if self.vrserver.exited() {
-            return None;
+            return Err(());
         }
         unsafe {
             let sys = &*self.system;
+            let mut ev = [0u8; 64];
+            for _ in 0..32 {
+                if !(sys.poll_next_event)(ev.as_mut_ptr(), ev.len() as u32) {
+                    break;
+                }
+                let ev_type = u32::from_ne_bytes([ev[0], ev[1], ev[2], ev[3]]);
+                // VREvent_Quit (700), VREvent_ProcessQuit (701), VREvent_QuitAcknowledged (703),
+                // VREvent_DriverRequestedQuit (704)
+                if (700..=705).contains(&ev_type) {
+                    return Err(());
+                }
+            }
             if !(sys.is_tracked_device_connected)(0) {
-                return Some(OpenVrActivity::Disconnected);
+                return Ok(OpenVrActivity::Disconnected);
             }
             let raw = (sys.get_tracked_device_activity_level)(0);
-            Some(OpenVrActivity::from_raw(raw))
+            Ok(OpenVrActivity::from_raw(raw))
         }
     }
 }
@@ -809,7 +836,6 @@ impl Drop for OpenVrSession {
     fn drop(&mut self) {
         unsafe {
             (self.shutdown)();
-            FreeLibrary(self.dll);
         }
     }
 }
@@ -965,17 +991,29 @@ impl SensorEngine {
             None
         };
 
-        // 2. Poll OpenVR (only attaches if vrserver.exe is already running; never launches SteamVR)
-        if self.openvr.is_none() && now >= self.next_openvr_try {
+        // 2. Poll OpenVR ONLY when explicitly requested (`SensorSource::OpenVr`) or in `Auto`
+        //    mode when Direct HID is NOT connected. Keeping the OpenVR pipe closed whenever
+        //    Direct HID is active avoids unnecessary `vrserver` client registration (and prevents
+        //    SteamVR from sending `VREvent_Quit` to our tray daemon on SteamVR shutdown).
+        let need_openvr = match settings.sensor_source {
+            SensorSource::OpenVr => true,
+            SensorSource::DirectHid => false,
+            SensorSource::Auto => !hid_connected,
+        };
+        if !need_openvr {
+            self.openvr = None;
+        } else if self.openvr.is_none() && now >= self.next_openvr_try {
             self.openvr = OpenVrSession::try_attach();
             self.next_openvr_try = now + Duration::from_secs(3);
         }
         let openvr_activity = if let Some(ref ovr) = self.openvr {
             match ovr.poll() {
-                Some(act) => act,
-                None => {
+                Ok(act) => act,
+                Err(()) => {
+                    // Detach immediately (`VR_ShutdownInternal`) and wait 15s so SteamVR can
+                    // finish shutting down without force-killing our tray daemon!
                     self.openvr = None;
-                    self.next_openvr_try = now + Duration::from_secs(2);
+                    self.next_openvr_try = now + Duration::from_secs(15);
                     OpenVrActivity::Disconnected
                 }
             }
