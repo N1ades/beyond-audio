@@ -57,10 +57,12 @@ impl Default for FactoryCalibration {
 }
 
 impl FactoryCalibration {
-    /// Effective base threshold (`cal + thresh + trim + prox_offset`), clamped safely to `u16`.
+    /// Effective base threshold (`thresh + trim + prox_offset + user_offset`), matching
+    /// Bigscreen's official `driver_BeyondSteamVR.dll` (`max(0, thresh + trim)`).
+    /// Note: `cal` (flash tag 6) is the programmed sensor baseline already subtracted by headset
+    /// firmware before emitting `raw_prox` in `0x23` reports, so it is NOT added here.
     pub fn effective_threshold(&self, user_offset: i32) -> u16 {
-        let sum = self.cal as i32
-            + self.thresh as i32
+        let sum = self.thresh as i32
             + self.trim as i32
             + self.prox_offset
             + user_offset;
@@ -1177,5 +1179,37 @@ mod tests {
         algo.update(1500, thresh, hyst);
         algo.update(1500, thresh, hyst);
         assert_eq!(algo.update(1500, thresh, hyst).0, false);
+    }
+
+    #[test]
+    fn factory_threshold_matches_official_beyond_driver_without_double_counting_cal() {
+        let cal = FactoryCalibration {
+            loaded_from_disk: true,
+            serial: "BS2EP2A011187".into(),
+            cal: 1467,
+            thresh: 684,
+            hyst: 100,
+            trim: 0,
+            prox_offset: 0,
+        };
+        assert_eq!(cal.effective_threshold(0), 684);
+        assert_eq!(cal.effective_threshold(-100), 584);
+        assert_eq!(cal.effective_threshold(200), 884);
+
+        let mut algo = ProxAlgorithm::new(3);
+        let eff = cal.effective_threshold(0);
+        // Desk / off-head (firmware already subtracted cal -> raw_prox = 0)
+        assert_eq!(algo.update(0, eff, cal.hyst).0, false);
+        // Put on headset
+        assert_eq!(algo.update(6000, eff, cal.hyst).0, true);
+        // Natural worn dips (1658..2007) stay solidly Worn with >1000 units of margin
+        for v in [2007, 1973, 1745, 1658, 1658, 1658] {
+            assert_eq!(algo.update(v, eff, cal.hyst).0, true);
+        }
+        // Take off headset (drops below 684 - 100 = 584)
+        for v in [0, 0, 0] {
+            algo.update(v, eff, cal.hyst);
+        }
+        assert_eq!(algo.detected(), false);
     }
 }

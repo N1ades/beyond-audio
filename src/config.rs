@@ -198,7 +198,7 @@ impl Default for Settings {
             sensor_source: SensorSource::Auto,
             threshold_mode: ThresholdMode::Factory,
             sensitivity_offset: 0,
-            custom_threshold: 2200,
+            custom_threshold: 1500,
             hysteresis: 100,
             moving_avg_samples: 3,
             treat_timeout_as_worn: false,

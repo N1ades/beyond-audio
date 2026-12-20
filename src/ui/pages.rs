@@ -934,7 +934,10 @@ pub fn draw_sensor(
         ThresholdMode::Factory => {
             let fc = &snap.sensor.factory_cal;
             let f_txt = if fc.loaded_from_disk {
-                format!("Flash ({})  cal {} + thresh {}", fc.serial, fc.cal, fc.thresh)
+                format!(
+                    "Flash ({})  thresh {} · hyst {} · cal {}",
+                    fc.serial, fc.thresh, fc.hyst, fc.cal
+                )
             } else {
                 format!("Default calibration  thresh {} · hyst {}", fc.thresh, fc.hyst)
             };

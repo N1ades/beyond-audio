@@ -6,6 +6,7 @@ use crate::gate::{GateController, PendingTransition};
 use crate::sensor::{SensorEngine, SensorSnapshot};
 use crate::startup;
 use std::collections::VecDeque;
+use std::io::Write as _;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_LOG_ENTRIES: usize = 80;
+const MAX_LOG_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct LogEntry {
@@ -238,15 +240,47 @@ impl Runtime {
     }
 }
 
+fn append_disk_log(ts: u64, level: u8, message: &str) {
+    let Ok(dir) = crate::config::data_dir() else {
+        return;
+    };
+    let path = dir.join("activity.log");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > MAX_LOG_FILE_BYTES
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        let keep_from = text.len() / 2;
+        let trimmed = text[keep_from..]
+            .find('\n')
+            .map(|i| &text[keep_from + i + 1..])
+            .unwrap_or("");
+        let _ = std::fs::write(&path, trimmed);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let lvl = match level {
+            1 => "OK  ",
+            2 => "WARN",
+            3 => "ERR ",
+            _ => "INFO",
+        };
+        let off = startup::local_utc_offset_secs();
+        let hms = startup::format_local_hms(ts, off);
+        let _ = writeln!(f, "[{hms}] [{lvl}] {message}");
+    }
+}
+
 fn push_log(logs: &mut VecDeque<LogEntry>, level: u8, message: String) {
+    let ts = startup::now_unix_secs();
+    append_disk_log(ts, level, &message);
     if logs.len() >= MAX_LOG_ENTRIES {
         logs.pop_front();
     }
-    logs.push_back(LogEntry {
-        ts: startup::now_unix_secs(),
-        level,
-        message,
-    });
+    logs.push_back(LogEntry { ts, level, message });
 }
 
 fn runtime_loop(
@@ -269,10 +303,11 @@ fn runtime_loop(
             &mut logs,
             1,
             format!(
-                "Loaded Beyond {} factory calibration (cal={}, thresh={}, eff={})",
+                "Loaded Beyond {} factory calibration (thresh={}, hyst={}, cal={} -> eff={})",
                 fc.serial,
-                fc.cal,
                 fc.thresh,
+                fc.hyst,
+                fc.cal,
                 fc.effective_threshold(cfg.sensitivity_offset)
             ),
         );
@@ -284,6 +319,7 @@ fn runtime_loop(
         );
     }
 
+    let started_at = Instant::now();
     let mut last_tray_icon = TrayIconKind::Muted;
     let mut last_tray_tip = String::new();
     let mut last_audio_enum = Instant::now() - Duration::from_secs(10);
@@ -389,7 +425,22 @@ fn runtime_loop(
         }
 
         let sensor_snap = sensor.poll(&cfg, now);
-        let tick = gate.update(sensor_snap.effective_worn, &cfg, now);
+        // On fresh startup while HID is connected and waiting for the very first 1 Hz status packet,
+        // avoid committing a premature Off-Head gate (which would briefly drop VR audio on restart).
+        let startup_hid_wait = cfg.override_mode == OverrideMode::Auto
+            && gate.committed_active().is_none()
+            && sensor_snap.effective_worn.is_none()
+            && sensor_snap.hid_connected
+            && now.saturating_duration_since(started_at) < Duration::from_secs(4);
+        let tick = if startup_hid_wait {
+            crate::gate::GateTick {
+                desired_active: None,
+                changed: false,
+                pending: None,
+            }
+        } else {
+            gate.update(sensor_snap.effective_worn, &cfg, now)
+        };
 
         if (tick.changed || force_reapply)
             && let Some(active) = tick.desired_active
