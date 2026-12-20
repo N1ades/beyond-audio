@@ -422,6 +422,8 @@ pub struct WindowClient<R, W> {
     output: W,
 }
 
+pub type SnapshotReply = (u64, AppSnapshot, Option<Settings>, bool);
+
 impl<R: Read, W: Write> WindowClient<R, W> {
     pub fn connect(mut input: R, output: W) -> io::Result<(Self, Settings)> {
         let frame = read_frame(&mut input)?;
@@ -433,7 +435,7 @@ impl<R: Read, W: Write> WindowClient<R, W> {
     pub fn snapshot_if_changed(
         &mut self,
         last_gen: u64,
-    ) -> io::Result<Option<(u64, AppSnapshot, Option<Settings>, bool)>> {
+    ) -> io::Result<Option<SnapshotReply>> {
         let mut req = [0u8; 9];
         req[0] = b'G';
         req[1..9].copy_from_slice(&last_gen.to_le_bytes());
@@ -507,4 +509,83 @@ pub fn run_window_child() -> Result<(), String> {
     let (mut client, settings) =
         WindowClient::connect(stdin.lock(), stdout.lock()).map_err(|e| e.to_string())?;
     crate::window::run(settings, &mut client).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trip_and_oversized_rejection() {
+        let mut buf = Vec::new();
+        let payload = b"H\t1\t0\t2\t-1\t0.000\t0.000\t42\tDirect HID\n";
+        write_frame(&mut buf, payload).unwrap();
+        let got = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(got, payload);
+
+        let oversized = ((MAX_PACKET as u32) + 1).to_le_bytes();
+        let err = read_frame(&mut oversized.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn snapshot_encode_decode_preserves_fields_and_sanitizes_delimiters() {
+        let mut snap = AppSnapshot {
+            desired_active: Some(true),
+            override_mode: OverrideMode::ForceOn,
+            updated_ts: 1_700_000_000,
+            pending: Some(PendingTransition {
+                target_active: false,
+                remaining_secs: 1.25,
+                progress: 0.5,
+            }),
+            ..AppSnapshot::default()
+        };
+        snap.sensor.active_source = "Direct HID";
+        snap.sensor.hid_connected = true;
+        snap.sensor.hid_streaming = true;
+        snap.sensor.hid_worn = Some(true);
+        snap.sensor.raw_prox = 4200;
+        snap.sensor.avg_prox = 4150;
+        snap.sensor.mainboard_c = Some(62.5);
+        snap.sensor.disp_left_c = None;
+        snap.sensor.hmd_model = "Bigscreen\tBeyond\n2e".into();
+        snap.sensor.history = vec![100, 200, 4200];
+        snap.logs.push(LogEntry {
+            ts: 123,
+            level: 0,
+            message: "ok\ttested\nline".into(),
+        });
+        let cfg = Settings {
+            custom_threshold: 2400,
+            ..Settings::default()
+        };
+        let encoded = encode_snapshot(&snap, &cfg, true);
+        let (decoded, decoded_cfg, sc) = decode_snapshot(&encoded);
+        assert!(sc);
+        assert_eq!(decoded.desired_active, Some(true));
+        assert_eq!(decoded.override_mode, OverrideMode::ForceOn);
+        assert_eq!(decoded.sensor.active_source, "Direct HID");
+        assert_eq!(decoded.sensor.raw_prox, 4200);
+        assert_eq!(decoded.sensor.mainboard_c, Some(62.5));
+        assert_eq!(decoded.sensor.disp_left_c, None);
+        assert_eq!(decoded.sensor.hmd_model, "Bigscreen Beyond 2e");
+        assert_eq!(decoded.sensor.history, vec![100, 200, 4200]);
+        assert!(!decoded.pending.unwrap().target_active);
+        assert_eq!(decoded.logs[0].message, "ok tested line");
+        assert_eq!(decoded_cfg.unwrap().custom_threshold, 2400);
+    }
+
+    #[test]
+    fn decode_helpers_handle_edge_values() {
+        assert_eq!(decode_opt_bool("-1"), None);
+        assert_eq!(decode_opt_bool("0"), Some(false));
+        assert_eq!(decode_opt_bool("1"), Some(true));
+        assert_eq!(decode_opt_bool("bad"), None);
+        assert_eq!(decode_opt_f32("-"), None);
+        assert_eq!(decode_opt_f32("NaN"), None);
+        assert_eq!(decode_opt_f32("inf"), None);
+        assert_eq!(decode_opt_f32("42.5"), Some(42.5));
+        assert_eq!(encode_opt_f32(Some(f32::NAN)), "-");
+    }
 }

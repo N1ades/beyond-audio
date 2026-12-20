@@ -716,7 +716,7 @@ fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
                 std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize());
             return Err(Error::new(
                 E_FAIL,
-                String::from_utf8_lossy(bytes).into_owned(),
+                String::from_utf8_lossy(bytes),
             ));
         }
         hr?;
@@ -1175,7 +1175,7 @@ impl Pass {
                         t.overlay_gpu_gen = cv.overlay_gen;
                     }
                     ctx.PSSetShaderResources(0, Some(&[None, None]));
-                    ctx.OMSetRenderTargets(Some(&[t.mip0_rtv.clone()]), None);
+                    ctx.OMSetRenderTargets(Some(std::slice::from_ref(&t.mip0_rtv)), None);
                     ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                         Width: w as f32,
                         Height: h as f32,
@@ -1391,7 +1391,7 @@ impl Pass {
             let (crop_tex, crop_srv) = desktop_tex;
             if has_overlay_bg {
                 ctx.PSSetShaderResources(0, Some(&[None, None]));
-                ctx.OMSetRenderTargets(Some(&[t.mip0_rtv.clone()]), None);
+                ctx.OMSetRenderTargets(Some(std::slice::from_ref(&t.mip0_rtv)), None);
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                     Width: w as f32,
                     Height: h as f32,

@@ -373,11 +373,10 @@ impl AudioController {
                     logs.push(format!("Output error: {e}"));
                 }
             }
-        } else if self.out_state.gated_device_id.is_some() {
-            if let Ok(Some(msg)) = self.restore_channel(eRender, out_cfg) {
+        } else if self.out_state.gated_device_id.is_some()
+            && let Ok(Some(msg)) = self.restore_channel(eRender, out_cfg) {
                 logs.push(msg);
             }
-        }
 
         if in_cfg.enabled {
             match self.apply_channel(eCapture, headset_active, in_cfg, 0) {
@@ -388,11 +387,10 @@ impl AudioController {
                     logs.push(format!("Mic error: {e}"));
                 }
             }
-        } else if self.in_state.gated_device_id.is_some() {
-            if let Ok(Some(msg)) = self.restore_channel(eCapture, in_cfg) {
+        } else if self.in_state.gated_device_id.is_some()
+            && let Ok(Some(msg)) = self.restore_channel(eCapture, in_cfg) {
                 logs.push(msg);
             }
-        }
 
         logs
     }
@@ -551,11 +549,10 @@ impl AudioController {
 
             match cfg.action {
                 AudioAction::Mute => {
-                    if target.disabled {
-                        if let Ok(pc) = PolicyConfig::new() {
+                    if target.disabled
+                        && let Ok(pc) = PolicyConfig::new() {
                             let _ = pc.set_endpoint_visibility(&target.id, true);
                         }
-                    }
                     self.set_mute_with_fade(&target.id, false, fade_ms, saved_vol)?;
                     Ok(Some(format!("Unmuted {kind_label}: {}", target.name)))
                 }
@@ -572,11 +569,10 @@ impl AudioController {
                         };
                         st.remembered_fallback_id = Some(cur_def.id.clone());
                     }
-                    if target.disabled {
-                        if let Ok(pc) = PolicyConfig::new() {
+                    if target.disabled
+                        && let Ok(pc) = PolicyConfig::new() {
                             let _ = pc.set_endpoint_visibility(&target.id, true);
                         }
-                    }
                     let pc = PolicyConfig::new()?;
                     pc.set_default_endpoint(&target.id, eConsole)?;
                     let _ = pc.set_default_endpoint(&target.id, eMultimedia);

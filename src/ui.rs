@@ -525,7 +525,7 @@ impl UiState {
         if let Some(ed) = &self.active_edit {
             let phase = self.settings.theme.reduce_motion
                 || ed.drag_selecting
-                || ((now.saturating_duration_since(ed.caret_blink_at).as_millis() / 530) % 2) == 0;
+                || (now.saturating_duration_since(ed.caret_blink_at).as_millis() / 530).is_multiple_of(2);
             if phase != self.caret_blink_visible {
                 self.caret_blink_visible = phase;
                 changed = true;
@@ -883,11 +883,10 @@ impl UiState {
         }
 
         cv.begin_ink_layer(!p.solid);
-        if modal_open && skip_desktop_planes {
-            if let Some(clip) = overlays::modal_backdrop_clip(self, lw, lh) {
+        if modal_open && skip_desktop_planes
+            && let Some(clip) = overlays::modal_backdrop_clip(self, lw, lh) {
                 cv.set_surface_clip(clip);
             }
-        }
 
         let bg_inp = if modal_open {
             InputState {
@@ -952,7 +951,7 @@ impl UiState {
             let blob_prs = anim_step(0x51de_b10c, if blob_in && bg_inp.down { 1.0 } else { 0.0 }, 30.0);
             let blob_tint = theme::blend(p.sidebar, p.accent, if p.dark { 0.34 } else { 0.24 });
             cv.push_glass(
-                blob_r.inflate(-1.0 * blob_prs),
+                blob_r.inflate(-blob_prs),
                 11.0,
                 GlassCorner::Capsule,
                 GlassKind::ActiveBlob,
@@ -1247,7 +1246,7 @@ impl UiState {
         let pill_pt = anim_step(0xca02, if pill_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
         if !p.solid {
             cv.push_glass(
-                pill_r.inflate(-1.0 * pill_pt),
+                pill_r.inflate(-pill_pt),
                 18.0,
                 GlassCorner::Capsule,
                 GlassKind::Capsule,

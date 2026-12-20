@@ -410,11 +410,11 @@ impl Settings {
             return s;
         };
         if let Some(v) = root.get("ui_scale").and_then(Json::as_u64) {
-            s.ui_scale = clamp_ui_scale(v as u16);
+            s.ui_scale = clamp_ui_scale(v.min(u16::MAX as u64) as u16);
         }
         if let Some(t) = root.get("theme") {
             if let Some(v) = t.get("index").and_then(Json::as_u64) {
-                s.theme.index = (v as u8).min(6);
+                s.theme.index = v.min(6) as u8;
             }
             if let Some(v) = t.get("hue_shift").and_then(Json::as_f64)
                 && v.is_finite()
@@ -422,19 +422,19 @@ impl Settings {
                 s.theme.hue_shift = (v.round() as i32).clamp(-180, 180) as i16;
             }
             if let Some(v) = t.get("background_opacity").and_then(Json::as_u64) {
-                s.theme.background_opacity = (v as u8).min(100);
+                s.theme.background_opacity = v.min(100) as u8;
             }
             if let Some(v) = t.get("background_blur").and_then(Json::as_u64) {
-                s.theme.background_blur = (v as u8).min(100);
+                s.theme.background_blur = v.min(100) as u8;
             }
             if let Some(v) = t.get("glass_refraction").and_then(Json::as_u64) {
-                s.theme.glass_refraction = (v as u8).min(100);
+                s.theme.glass_refraction = v.min(100) as u8;
             }
             if let Some(v) = t.get("glass_dispersion").and_then(Json::as_u64) {
-                s.theme.glass_dispersion = (v as u8).min(100);
+                s.theme.glass_dispersion = v.min(100) as u8;
             }
             if let Some(v) = t.get("glass_depth").and_then(Json::as_u64) {
-                s.theme.glass_depth = (v as u8).min(100);
+                s.theme.glass_depth = v.min(100) as u8;
             }
             if let Some(v) = t.get("live_desktop_refraction").and_then(Json::as_bool) {
                 s.theme.live_desktop_refraction = v;
@@ -448,18 +448,18 @@ impl Settings {
             if let Some(arr) = t.get("custom").and_then(Json::as_array)
                 && arr.len() >= 4
             {
-                for i in 0..4 {
-                    if let Some(c) = arr[i].as_u64() {
-                        s.theme.custom[i] = (c as u32) & 0x00ff_ffff;
+                for (dst, item) in s.theme.custom.iter_mut().zip(arr.iter()) {
+                    if let Some(c) = item.as_u64() {
+                        *dst = (c as u32) & 0x00ff_ffff;
                     }
                 }
             }
             if let Some(arr) = t.get("custom_ext").and_then(Json::as_array)
                 && arr.len() >= 4
             {
-                for i in 0..4 {
-                    if let Some(c) = arr[i].as_u64() {
-                        s.theme.custom_ext[i] = (c as u32) & 0x00ff_ffff;
+                for (dst, item) in s.theme.custom_ext.iter_mut().zip(arr.iter()) {
+                    if let Some(c) = item.as_u64() {
+                        *dst = (c as u32) & 0x00ff_ffff;
                     }
                 }
             }
@@ -471,10 +471,10 @@ impl Settings {
         }
         if let Some(se) = root.get("sensor") {
             if let Some(v) = se.get("source").and_then(Json::as_u64) {
-                s.sensor_source = SensorSource::from_u8(v as u8);
+                s.sensor_source = SensorSource::from_u8(v.min(u8::MAX as u64) as u8);
             }
             if let Some(v) = se.get("threshold_mode").and_then(Json::as_u64) {
-                s.threshold_mode = ThresholdMode::from_u8(v as u8);
+                s.threshold_mode = ThresholdMode::from_u8(v.min(u8::MAX as u64) as u8);
             }
             if let Some(v) = se.get("sensitivity_offset").and_then(Json::as_f64)
                 && v.is_finite()
@@ -482,33 +482,33 @@ impl Settings {
                 s.sensitivity_offset = (v.round() as i32).clamp(-2500, 2500);
             }
             if let Some(v) = se.get("custom_threshold").and_then(Json::as_u64) {
-                s.custom_threshold = (v as u16).clamp(200, 15000);
+                s.custom_threshold = v.clamp(200, 15000) as u16;
             }
             if let Some(v) = se.get("hysteresis").and_then(Json::as_u64) {
-                s.hysteresis = (v as u16).clamp(25, 1000);
+                s.hysteresis = v.clamp(25, 1000) as u16;
             }
             if let Some(v) = se.get("moving_avg_samples").and_then(Json::as_u64) {
-                s.moving_avg_samples = (v as u8).clamp(1, 10);
+                s.moving_avg_samples = v.clamp(1, 10) as u8;
             }
             if let Some(v) = se.get("treat_timeout_as_worn").and_then(Json::as_bool) {
                 s.treat_timeout_as_worn = v;
             }
             if let Some(v) = se.get("disconnect_behavior").and_then(Json::as_u64) {
-                s.disconnect_behavior = DisconnectBehavior::from_u8(v as u8);
+                s.disconnect_behavior = DisconnectBehavior::from_u8(v.min(u8::MAX as u64) as u8);
             }
         }
         if let Some(tm) = root.get("timing") {
             if let Some(v) = tm.get("put_on_delay_ms").and_then(Json::as_u64) {
-                s.put_on_delay_ms = (v as u32).min(5000);
+                s.put_on_delay_ms = v.min(5000) as u32;
             }
             if let Some(v) = tm.get("take_off_delay_ms").and_then(Json::as_u64) {
-                s.take_off_delay_ms = (v as u32).min(30000);
+                s.take_off_delay_ms = v.min(30000) as u32;
             }
             if let Some(v) = tm.get("override_mode").and_then(Json::as_u64) {
-                s.override_mode = OverrideMode::from_u8(v as u8);
+                s.override_mode = OverrideMode::from_u8(v.min(u8::MAX as u64) as u8);
             }
             if let Some(v) = tm.get("fade_ms").and_then(Json::as_u64) {
-                s.fade_ms = (v as u16).min(1000);
+                s.fade_ms = v.min(1000) as u16;
             }
         }
         let parse_ch = |obj: &Json, dst: &mut ChannelConfig| {
@@ -516,7 +516,7 @@ impl Settings {
                 dst.enabled = v;
             }
             if let Some(v) = obj.get("action").and_then(Json::as_u64) {
-                dst.action = AudioAction::from_u8(v as u8);
+                dst.action = AudioAction::from_u8(v.min(u8::MAX as u64) as u8);
             }
             if let Some(v) = obj.get("target_id").and_then(Json::as_str) {
                 dst.target_id = v.to_owned();
@@ -556,21 +556,25 @@ mod tests {
 
     #[test]
     fn settings_round_trip_preserves_all_fields() {
-        let mut s = Settings::default();
-        s.ui_scale = 125;
+        let mut s = Settings {
+            ui_scale: 125,
+            sensor_source: SensorSource::DirectHid,
+            threshold_mode: ThresholdMode::Custom,
+            sensitivity_offset: -320,
+            custom_threshold: 3100,
+            hysteresis: 175,
+            moving_avg_samples: 5,
+            put_on_delay_ms: 250,
+            take_off_delay_ms: 4500,
+            override_mode: OverrideMode::ForceOn,
+            fade_ms: 320,
+            restore_on_exit: false,
+            start_minimized: true,
+            ..Settings::default()
+        };
         s.theme.index = 2;
         s.theme.hue_shift = -45;
         s.theme.reduce_transparency = true;
-        s.sensor_source = SensorSource::DirectHid;
-        s.threshold_mode = ThresholdMode::Custom;
-        s.sensitivity_offset = -320;
-        s.custom_threshold = 3100;
-        s.hysteresis = 175;
-        s.moving_avg_samples = 5;
-        s.put_on_delay_ms = 250;
-        s.take_off_delay_ms = 4500;
-        s.override_mode = OverrideMode::ForceOn;
-        s.fade_ms = 320;
         s.output.action = AudioAction::SwitchDefault;
         s.output.target_id = "{0.0.0.00000000}.{abc}".into();
         s.output.fallback_id = "{0.0.0.00000000}.{def}".into();
@@ -578,8 +582,6 @@ mod tests {
         s.input.enabled = true;
         s.input.action = AudioAction::DisableDevice;
         s.input.set_default_on_enable = true;
-        s.restore_on_exit = false;
-        s.start_minimized = true;
 
         let encoded = s.to_json();
         let decoded = Settings::from_json(&encoded);
@@ -590,5 +592,70 @@ mod tests {
     fn malformed_json_falls_back_safely() {
         let s = Settings::from_json("{not valid json");
         assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn oversized_numbers_clamp_without_truncating_or_wrapping() {
+        let raw = r#"{
+            "ui_scale": 70000,
+            "theme": {
+                "index": 258,
+                "hue_shift": 9999,
+                "background_opacity": 300,
+                "background_blur": 999,
+                "glass_refraction": 500,
+                "glass_dispersion": 500,
+                "glass_depth": 500
+            },
+            "sensor": {
+                "source": 257,
+                "threshold_mode": 257,
+                "sensitivity_offset": -99999,
+                "custom_threshold": 70000,
+                "hysteresis": 70000,
+                "moving_avg_samples": 257,
+                "disconnect_behavior": 257
+            },
+            "timing": {
+                "put_on_delay_ms": 5000000000,
+                "take_off_delay_ms": 5000000000,
+                "override_mode": 257,
+                "fade_ms": 70000
+            },
+            "output": { "action": 257 }
+        }"#;
+        let s = Settings::from_json(raw);
+        assert_eq!(s.ui_scale, 150);
+        assert_eq!(s.theme.index, 6);
+        assert_eq!(s.theme.hue_shift, 180);
+        assert_eq!(s.theme.background_opacity, 100);
+        assert_eq!(s.theme.background_blur, 100);
+        assert_eq!(s.theme.glass_refraction, 100);
+        assert_eq!(s.theme.glass_dispersion, 100);
+        assert_eq!(s.theme.glass_depth, 100);
+        assert_eq!(s.sensor_source, SensorSource::Auto);
+        assert_eq!(s.threshold_mode, ThresholdMode::Factory);
+        assert_eq!(s.sensitivity_offset, -2500);
+        assert_eq!(s.custom_threshold, 15000);
+        assert_eq!(s.hysteresis, 1000);
+        assert_eq!(s.moving_avg_samples, 10);
+        assert_eq!(s.disconnect_behavior, DisconnectBehavior::TreatOffHead);
+        assert_eq!(s.put_on_delay_ms, 5000);
+        assert_eq!(s.take_off_delay_ms, 30000);
+        assert_eq!(s.override_mode, OverrideMode::Auto);
+        assert_eq!(s.fade_ms, 1000);
+        assert_eq!(s.output.action, AudioAction::Mute);
+    }
+
+    #[test]
+    fn bom_prefixed_json_and_ui_scale_steps_work() {
+        let mut s = Settings::default();
+        s.output.target_id = "dev\"\\line\nend".into();
+        let raw = format!("\u{feff}{}", s.to_json());
+        assert_eq!(Settings::from_json(&raw).output.target_id, s.output.target_id);
+        assert_eq!(step_ui_scale(100, 1), 110);
+        assert_eq!(step_ui_scale(150, 1), 150);
+        assert_eq!(step_ui_scale(75, -1), 75);
+        assert_eq!(step_ui_scale(100, -1), 95);
     }
 }

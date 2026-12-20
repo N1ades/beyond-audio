@@ -303,8 +303,8 @@ fn parse_u16_le_array(val: &Json) -> Option<u16> {
     if arr.len() < 2 {
         return None;
     }
-    let lo = arr[0].as_u64()? as u8;
-    let hi = arr[1].as_u64()? as u8;
+    let lo = u8::try_from(arr[0].as_u64()?).ok()?;
+    let hi = u8::try_from(arr[1].as_u64()?).ok()?;
     Some(u16::from_le_bytes([lo, hi]))
 }
 
@@ -383,8 +383,8 @@ pub fn load_factory_calibration() -> FactoryCalibration {
         if let Ok(entries) = fs::read_dir(&bin) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
-                if name.starts_with("headset_memory_backup_") && name.ends_with(".json") {
-                    if let Ok(text) = fs::read_to_string(ent.path())
+                if name.starts_with("headset_memory_backup_") && name.ends_with(".json")
+                    && let Ok(text) = fs::read_to_string(ent.path())
                         && let Ok(root) = Json::parse(text.trim_start_matches('\u{feff}'))
                     {
                         if let Some(v) = root.get("6").and_then(parse_u16_le_array) {
@@ -406,7 +406,6 @@ pub fn load_factory_calibration() -> FactoryCalibration {
                         }
                         return cal;
                     }
-                }
             }
         }
     }
@@ -568,7 +567,7 @@ fn find_beyond_hid_path() -> Option<Vec<u16>> {
                 &mut req,
                 std::ptr::null_mut(),
             );
-            if req < 8 || req > 4096 {
+            if !(8..=4096).contains(&req) {
                 continue;
             }
             let mut buf = vec![0u8; req as usize];
@@ -586,7 +585,7 @@ fn find_beyond_hid_path() -> Option<Vec<u16>> {
             {
                 let wide_bytes = &buf[4..];
                 let mut wide: Vec<u16> = wide_bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .take_while(|&w| w != 0)
                     .collect();
@@ -1163,22 +1162,22 @@ mod tests {
         let thresh = 2150;
         let hyst = 100;
         // Off-head baseline around 1450
-        assert_eq!(algo.update(1450, thresh, hyst).0, false);
-        assert_eq!(algo.update(1480, thresh, hyst).0, false);
-        assert_eq!(algo.update(1460, thresh, hyst).0, false);
+        assert!(!algo.update(1450, thresh, hyst).0);
+        assert!(!algo.update(1480, thresh, hyst).0);
+        assert!(!algo.update(1460, thresh, hyst).0);
         // Single noisy spike below window average threshold does not false-trigger
-        assert_eq!(algo.update(3500, thresh, hyst).0, false); // avg = (1480+1460+3500)/3 = 2146 < 2250
+        assert!(!algo.update(3500, thresh, hyst).0); // avg = (1480+1460+3500)/3 = 2146 < 2250
         // Putting headset on solidly triggers Worn
-        assert_eq!(algo.update(7800, thresh, hyst).0, true);
-        assert_eq!(algo.update(8100, thresh, hyst).0, true);
+        assert!(algo.update(7800, thresh, hyst).0);
+        assert!(algo.update(8100, thresh, hyst).0);
         // Hovering inside hysteresis deadband (2051..2249) stays Worn
         algo.update(2120, thresh, hyst);
         algo.update(2120, thresh, hyst);
-        assert_eq!(algo.update(2120, thresh, hyst).0, true);
+        assert!(algo.update(2120, thresh, hyst).0);
         // Dropping below thresh - hyst (2050) transitions to Off-Head
         algo.update(1500, thresh, hyst);
         algo.update(1500, thresh, hyst);
-        assert_eq!(algo.update(1500, thresh, hyst).0, false);
+        assert!(!algo.update(1500, thresh, hyst).0);
     }
 
     #[test]
@@ -1195,21 +1194,61 @@ mod tests {
         assert_eq!(cal.effective_threshold(0), 684);
         assert_eq!(cal.effective_threshold(-100), 584);
         assert_eq!(cal.effective_threshold(200), 884);
+        assert_eq!(cal.effective_threshold(-99999), 100);
+        assert_eq!(cal.effective_threshold(99999), 60_000);
 
         let mut algo = ProxAlgorithm::new(3);
         let eff = cal.effective_threshold(0);
         // Desk / off-head (firmware already subtracted cal -> raw_prox = 0)
-        assert_eq!(algo.update(0, eff, cal.hyst).0, false);
+        assert!(!algo.update(0, eff, cal.hyst).0);
         // Put on headset
-        assert_eq!(algo.update(6000, eff, cal.hyst).0, true);
+        assert!(algo.update(6000, eff, cal.hyst).0);
         // Natural worn dips (1658..2007) stay solidly Worn with >1000 units of margin
         for v in [2007, 1973, 1745, 1658, 1658, 1658] {
-            assert_eq!(algo.update(v, eff, cal.hyst).0, true);
+            assert!(algo.update(v, eff, cal.hyst).0);
         }
         // Take off headset (drops below 684 - 100 = 584)
         for v in [0, 0, 0] {
             algo.update(v, eff, cal.hyst);
         }
-        assert_eq!(algo.detected(), false);
+        assert!(!algo.detected());
+    }
+
+    #[test]
+    fn hid_parser_rejects_short_or_wrong_report_and_handles_no_report_id() {
+        assert!(parse_hid_status_report(&[]).is_none());
+        assert!(parse_hid_status_report(&[0x00, 0x22, 0, 0, 0, 0, 0]).is_none());
+        assert!(parse_hid_status_report(&[0x23, 0, 0, 0, 0]).is_none());
+        let pkt = parse_hid_status_report(&[0x23, 0x00, 0x12, 0x34, 0x05, 0xDC]).unwrap();
+        assert_eq!(pkt.fan_duty, 0x1234);
+        assert_eq!(pkt.raw_prox, 1500);
+        assert_eq!(pkt.mainboard_c, None);
+        assert_eq!(pkt.fw_state, 0);
+    }
+
+    #[test]
+    fn parse_u16_le_array_rejects_out_of_range_bytes() {
+        let good = Json::parse("[172, 2]").unwrap();
+        assert_eq!(parse_u16_le_array(&good), Some(684));
+        let bad = Json::parse("[256, 2]").unwrap();
+        assert_eq!(parse_u16_le_array(&bad), None);
+        let short = Json::parse("[1]").unwrap();
+        assert_eq!(parse_u16_le_array(&short), None);
+    }
+
+    #[test]
+    fn prox_window_resize_and_openvr_activity_states() {
+        let mut algo = ProxAlgorithm::new(5);
+        for v in [100, 200, 300, 400, 500] {
+            algo.update(v, 5000, 100);
+        }
+        assert_eq!(algo.avg_prox(), 300);
+        algo.set_window_len(2);
+        assert_eq!(algo.update(600, 5000, 100).1, 550);
+        assert_eq!(algo.samples(), 6);
+        assert_eq!(OpenVrActivity::from_raw(1).is_worn(false), Some(true));
+        assert_eq!(OpenVrActivity::from_raw(2).is_worn(false), Some(false));
+        assert_eq!(OpenVrActivity::from_raw(2).is_worn(true), Some(true));
+        assert_eq!(OpenVrActivity::from_raw(99).is_worn(true), None);
     }
 }

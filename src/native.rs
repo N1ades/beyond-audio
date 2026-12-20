@@ -1,6 +1,6 @@
 //! Frameless Win32 Liquid Glass window host with DirectComposition HostBackdropBrush
 //! + D3D11 premultiplied swap chain, Windows 11 rounded corners, Per-Monitor HiDPI,
-//! OS accessibility awareness, and automatic solid GDI fallback.
+//!   OS accessibility awareness, and automatic solid GDI fallback.
 
 pub mod compositor;
 pub mod desktop_capture;

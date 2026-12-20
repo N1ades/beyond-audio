@@ -185,9 +185,11 @@ mod tests {
     #[test]
     fn asymmetric_debounce_cancels_brief_headset_lift() {
         let mut gate = GateController::new();
-        let mut s = Settings::default();
-        s.put_on_delay_ms = 0;
-        s.take_off_delay_ms = 2000;
+        let s = Settings {
+            put_on_delay_ms: 0,
+            take_off_delay_ms: 2000,
+            ..Settings::default()
+        };
         let t0 = Instant::now();
 
         // Initial worn state commits immediately
@@ -243,5 +245,31 @@ mod tests {
         let r2 = gate.update(Some(false), &s, t0 + Duration::from_millis(100));
         assert_eq!(r2.desired_active, None);
         assert!(!r2.changed);
+    }
+
+    #[test]
+    fn disconnect_behavior_and_invalidate_work_as_configured() {
+        let mut gate = GateController::new();
+        let mut s = Settings {
+            take_off_delay_ms: 0,
+            ..Settings::default()
+        };
+        let t0 = Instant::now();
+
+        let _ = gate.update(Some(true), &s, t0);
+        s.disconnect_behavior = DisconnectBehavior::LeaveUnchanged;
+        let hold = gate.update(None, &s, t0 + Duration::from_millis(50));
+        assert_eq!(hold.desired_active, Some(true));
+        assert!(!hold.changed);
+
+        s.disconnect_behavior = DisconnectBehavior::TreatOffHead;
+        let gate_off = gate.update(None, &s, t0 + Duration::from_millis(100));
+        assert_eq!(gate_off.desired_active, Some(false));
+        assert!(gate_off.changed);
+
+        gate.invalidate();
+        let re_emit = gate.update(Some(false), &s, t0 + Duration::from_millis(150));
+        assert_eq!(re_emit.desired_active, Some(false));
+        assert!(re_emit.changed);
     }
 }

@@ -223,9 +223,9 @@ impl Theme {
         let derived = derive_ext([bg, panel, fg, accent], fam_default);
         let mut ext = derived;
         if self.index == 6 {
-            for bit in 0..4 {
+            for (bit, (dst, src)) in ext.iter_mut().zip(self.custom_ext.iter()).enumerate() {
                 if self.custom_ext_mask & (1 << bit) != 0 {
-                    ext[bit] = self.custom_ext[bit];
+                    *dst = *src;
                 }
             }
         }
@@ -383,24 +383,6 @@ pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hsv_round_trips_colors_cleanly() {
-        for rgb in [0x78_b7ff, 0xff_9ac4, 0x06_63cd, 0x18_181c, 0x00_0000, 0xff_ffff, 0x5e_ead4] {
-            let (h, s, v) = rgb_to_hsv(rgb);
-            let back = hsv_to_rgb(h, s, v);
-            for shift in [16, 8, 0] {
-                let a = ((rgb >> shift) & 0xFF) as i32;
-                let b = ((back >> shift) & 0xFF) as i32;
-                assert!((a - b).abs() <= 1, "rgb={rgb:06x} back={back:06x}");
-            }
-        }
-    }
-}
-
 pub fn blend(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |shift: u32| -> u32 {
@@ -418,4 +400,22 @@ fn complementary_accent(panel: u32, accent: u32) -> u32 {
         return if dark_panel { 0xff9f5a } else { 0xd9683f };
     }
     legible(shifted, &[panel])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_round_trips_colors_cleanly() {
+        for rgb in [0x78_b7ff, 0xff_9ac4, 0x06_63cd, 0x18_181c, 0x00_0000, 0xff_ffff, 0x5e_ead4] {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            let back = hsv_to_rgb(h, s, v);
+            for shift in [16, 8, 0] {
+                let a = ((rgb >> shift) & 0xFF) as i32;
+                let b = ((back >> shift) & 0xFF) as i32;
+                assert!((a - b).abs() <= 1, "rgb={rgb:06x} back={back:06x}");
+            }
+        }
+    }
 }

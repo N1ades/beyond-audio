@@ -286,7 +286,7 @@ fn draw_modal_header(
     let ht = anim_step(anim_key(0xc105, close_r), if hov { 1.0 } else { 0.0 }, 24.0);
     let pt = anim_step(anim_key(0xc106, close_r), if hov && inp.down { 1.0 } else { 0.0 }, 34.0);
     if ht > 0.01 {
-        let cr = close_r.inflate(-1.0 * pt);
+        let cr = close_r.inflate(-pt);
         if p.solid {
             cv.rounded_ink(cr, 9.0, p.fg, ((20.0 + 18.0 * pt) * ht) as u8);
         } else {
@@ -371,7 +371,7 @@ fn draw_appearance(
         let hov = r.contains(inp.mx, inp.my);
         let ht = anim_step(0xaa10 + u64::from(i), if hov { 1.0 } else { 0.0 }, 22.0);
         let pt = anim_step(0xaa20 + u64::from(i), if hov && inp.down { 1.0 } else { 0.0 }, 34.0);
-        let dr = r.inflate(-1.0 * pt + 0.25 * ht * (1.0 - pt));
+        let dr = r.inflate(-pt + 0.25 * ht * (1.0 - pt));
         let fill = theme::blend(p.raised, p.fg, 0.09 * ht);
         cv.rounded(dr, 9.0, fill, 255);
         if p.solid {
@@ -450,7 +450,7 @@ fn draw_appearance(
         color_popover_rect(modal, open.min(COLOR_SLOT_COUNT - 1), lw, lh)
             .contains(raw_inp.mx, raw_inp.my)
     });
-    for i in 0..COLOR_SLOT_COUNT {
+    for (i, label) in GROUP_LABELS.iter().enumerate() {
         let r = color_chip_rect(modal, i);
         cv.register(r);
         let hov = r.contains(raw_inp.mx, raw_inp.my) && !pop_blocks_ptr;
@@ -498,7 +498,7 @@ fn draw_appearance(
             12.0,
             Rect::new(r.x + 28.0, r.y, r.w - 86.0, r.h),
             p.fg,
-            GROUP_LABELS[i],
+            label,
             false,
         );
         cv.text_right(

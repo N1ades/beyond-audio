@@ -1536,9 +1536,9 @@ impl Canvas {
         let px_col = stripe | 0xFF00_0000;
         for (ry, y) in (y0..y1).enumerate() {
             let row = &mut self.pixels[y * w..y * w + w];
-            for px in x0..x1 {
-                if (px + ry) % step < 2 {
-                    row[px] = px_col;
+            for (px, slot) in row[x0..x1].iter_mut().enumerate() {
+                if (x0 + px + ry) % step < 2 {
+                    *slot = px_col;
                 }
             }
         }
@@ -1612,21 +1612,20 @@ impl Canvas {
                 let vy = (y as f32 + 0.5) - ay;
                 let vy2 = vy * vy;
                 let row = &mut self.pixels[y * w..y * w + w];
-                for x in rx0..rx1 {
-                    let vx = (x as f32 + 0.5) - ax;
+                for (x_off, dst) in row[rx0..rx1].iter_mut().enumerate() {
+                    let vx = ((rx0 + x_off) as f32 + 0.5) - ax;
                     let d2 = vx * vx + vy2;
                     if d2 >= r_outer_sq {
                         continue;
                     }
                     if d2 <= r_inner_sq {
-                        row[x] = fg_opaque;
+                        *dst = fg_opaque;
                     } else {
                         let cov = (r_outer - d2.sqrt()).min(max_cov);
                         let a = (cov * 255.0 + 0.5) as u8;
                         if a == 255 {
-                            row[x] = fg_opaque;
+                            *dst = fg_opaque;
                         } else if a > 0 {
-                            let dst = &mut row[x];
                             if *dst == 0 {
                                 *dst = fg_rgb | (u32::from(a) << 24);
                             } else if (*dst & 0x00FF_FFFF) == fg_rgb {
@@ -1672,8 +1671,8 @@ impl Canvas {
             let vy = py - ay;
             let vy_dy = vy * dy;
             let row = &mut self.pixels[y * w..y * w + w];
-            for x in rx0..rx1 {
-                let vx = (x as f32 + 0.5) - ax;
+            for (x_off, dst) in row[rx0..rx1].iter_mut().enumerate() {
+                let vx = ((rx0 + x_off) as f32 + 0.5) - ax;
                 let t = ((vx * dx + vy_dy) * inv_len_sq).clamp(0.0, 1.0);
                 let ex = vx - dx * t;
                 let ey = vy - dy * t;
@@ -1682,14 +1681,13 @@ impl Canvas {
                     continue;
                 }
                 if d2 <= r_inner_sq {
-                    row[x] = fg_opaque;
+                    *dst = fg_opaque;
                 } else {
                     let cov = (r_outer - d2.sqrt()).min(max_cov);
                     let a = (cov * 255.0 + 0.5) as u8;
                     if a == 255 {
-                        row[x] = fg_opaque;
+                        *dst = fg_opaque;
                     } else if a > 0 {
-                        let dst = &mut row[x];
                         if *dst == 0 {
                             *dst = fg_rgb | (u32::from(a) << 24);
                         } else if (*dst & 0x00FF_FFFF) == fg_rgb {

@@ -144,7 +144,7 @@ fn beyond_icon(size: usize, style: IconStyle) -> Vec<u8> {
                         }
                         IconStyle::Muted => {
                             // Crisp diagonal mute slash across visor
-                            let dist_slash = (x - y).abs() * 0.7071;
+                            let dist_slash = (x - y).abs() * std::f64::consts::FRAC_1_SQRT_2;
                             if dist_slash < 0.085 && x.abs() < 0.62 && y.abs() < 0.62 {
                                 rgb = [248, 113, 113];
                             }

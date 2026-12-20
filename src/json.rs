@@ -137,6 +137,9 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
         let n: f64 = s.parse().map_err(|_| format!("bad number {s}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite number {s}"));
+        }
         Ok(Json::Number(n))
     }
 
@@ -283,5 +286,23 @@ mod tests {
         assert_eq!(b.get("bucketId").unwrap().as_str(), Some("gemini-5h"));
         assert!((b.get("remainingFraction").unwrap().as_f64().unwrap() - 0.91424227).abs() < 1e-7);
         assert_eq!(j.get("note").unwrap().as_str(), Some("line1\nA😀"));
+    }
+
+    #[test]
+    fn rejects_non_finite_numbers_deep_nesting_and_malformed_input() {
+        assert!(Json::parse("1e999").is_err());
+        assert!(Json::parse("-1e999").is_err());
+        assert!(Json::parse("123 trailing").is_err());
+        assert!(Json::parse(r#""unterminated"#).is_err());
+        assert!(Json::parse(r#""\x41""#).is_err());
+        assert!(Json::parse(r#""\u12""#).is_err());
+        let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+        assert!(Json::parse(&deep).is_err());
+        // Lone surrogate degrades gracefully to U+FFFD
+        assert_eq!(Json::parse(r#""\ud83d""#).unwrap().as_str(), Some("\u{fffd}"));
+        assert_eq!(Json::parse(r#""42""#).unwrap().as_u64(), Some(42));
+        assert_eq!(Json::parse("-5").unwrap().as_u64(), None);
+        assert_eq!(Json::parse("true").unwrap().as_bool(), Some(true));
+        assert_eq!(Json::parse("null").unwrap(), Json::Null);
     }
 }
