@@ -19,7 +19,7 @@ opt-level = "z"
 
 [dependencies]
 arboard = { version = "3", default-features = false }
-liquid-glass-win = { git = "https://github.com/N1ades/liquid-glass-win.git", tag = "v0.1.2", features = ["gpu", "popup", "tray", "audit"] }
+liquid-glass-win = { git = "https://github.com/N1ades/liquid-glass-win.git", tag = "v0.1.3", features = ["gpu", "popup", "tray", "audit"] }
 windows-core = { version = "0.62.2", default-features = false }
 windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Devices_FunctionDiscovery",
@@ -33,4 +33,4 @@ windows = { version = "0.62.2", default-features = false, features = [
 ] }
 
 [build-dependencies]
-liquid-glass-win-build = { git = "https://github.com/N1ades/liquid-glass-win.git", tag = "v0.1.2" }
+liquid-glass-win-build = { git = "https://github.com/N1ades/liquid-glass-win.git", tag = "v0.1.3" }
