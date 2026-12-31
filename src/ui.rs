@@ -1,253 +1,23 @@
-//! Nyades Liquid Glass UI shell, spring animator, shared Apple-HIG controls,
-//! floating sidebar rail (no side accent bars), and free-floating header bar.
+//! Nyades Liquid Glass UI shell powered by `liquid-glass-win`:
+//! zero `thread_local!` state, shared Apple-HIG controls, floating sidebar rail
+//! (zero vertical left indicator bars), and free-floating header bar.
 
 pub mod overlays;
 pub mod pages;
 
-use crate::canvas::{Accessibility, Canvas, Font, GlassCorner, GlassKind, Rect};
-use crate::config::{OverrideMode, Settings, UI_SCALE_STOPS};
+use crate::canvas::{Canvas, Font, FrameUniforms, GlassCorner, GlassKind, Rect};
+use crate::config::{OverrideMode, Settings};
 use crate::native::{InputState, Key};
 use crate::runtime::AppSnapshot;
-use crate::theme::{self, Theme};
-use std::cell::RefCell;
+use crate::theme::{self, Paint};
+use liquid_glass_win::ui::{
+    self as lg_ui, AppearanceState, ButtonStyle, EditKeyOutcome, ModalState, UiKit,
+    integrate_spring, stable_id,
+};
 use std::time::{Duration, Instant};
 
 pub const RAIL_W: f32 = 216.0;
 pub const HEADER_H: f32 = 62.0;
-
-// ── 2nd-Order Underdamped Harmonic Spring Animator (0% idle CPU when settled) ──
-
-struct AnimBank {
-    dt: f32,
-    still: bool,
-    active: bool,
-    frame: u64,
-    entries: Vec<(u64, f32, u64)>,
-    springs: Vec<(u64, f32, f32, u64)>,
-}
-
-impl AnimBank {
-    const fn new() -> Self {
-        Self {
-            dt: 0.016,
-            still: false,
-            active: false,
-            frame: 0,
-            entries: Vec::new(),
-            springs: Vec::new(),
-        }
-    }
-}
-
-thread_local! {
-    static ANIM: RefCell<AnimBank> = const { RefCell::new(AnimBank::new()) };
-}
-
-fn anim_begin(dt: f32, still: bool) {
-    ANIM.with(|b| {
-        let mut bank = b.borrow_mut();
-        bank.dt = dt.clamp(0.001, 0.032);
-        bank.still = still;
-        bank.active = false;
-        bank.frame = bank.frame.wrapping_add(1);
-    });
-}
-
-fn anim_end() -> bool {
-    ANIM.with(|b| {
-        let mut bank = b.borrow_mut();
-        let cur = bank.frame;
-        bank.entries.retain(|e| cur.wrapping_sub(e.2) <= 2);
-        bank.springs.retain(|s| cur.wrapping_sub(s.3) <= 2);
-        bank.active
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn integrate_spring(
-    pos: &mut f32,
-    vel: &mut f32,
-    target: f32,
-    dt: f32,
-    stiffness: f32,
-    damping: f32,
-    eps: f32,
-    still: bool,
-) -> bool {
-    let vel_eps = eps * 8.0;
-    if still || ((*pos - target).abs() <= eps && vel.abs() <= vel_eps) {
-        *pos = target;
-        *vel = 0.0;
-        return false;
-    }
-    let h = dt.clamp(0.001, 0.032) * 0.5;
-    for _ in 0..2 {
-        let acc = stiffness * (target - *pos) - damping * *vel;
-        *vel += acc * h;
-        *pos += *vel * h;
-    }
-    if (*pos - target).abs() <= eps && vel.abs() <= vel_eps {
-        *pos = target;
-        *vel = 0.0;
-        false
-    } else {
-        true
-    }
-}
-
-pub fn spring_peek(key: u64) -> Option<f32> {
-    ANIM.with(|b| b.borrow().springs.iter().find(|s| s.0 == key).map(|s| s.1))
-}
-
-pub fn anim_peek(key: u64) -> Option<f32> {
-    ANIM.with(|b| b.borrow().entries.iter().find(|e| e.0 == key).map(|e| e.1))
-}
-
-fn spring_step_inner(
-    key: u64,
-    target: f32,
-    stiffness: f32,
-    damping: f32,
-    eps: f32,
-    snap_now: bool,
-) -> (f32, f32) {
-    ANIM.with(|b| {
-        let mut bank = b.borrow_mut();
-        let cur_frame = bank.frame;
-        let still = bank.still;
-        let dt = bank.dt;
-        let mut active = false;
-        let out = if let Some(entry) = bank.springs.iter_mut().find(|s| s.0 == key) {
-            entry.3 = cur_frame;
-            if snap_now {
-                entry.1 = target;
-                entry.2 = 0.0;
-            } else {
-                active = integrate_spring(
-                    &mut entry.1,
-                    &mut entry.2,
-                    target,
-                    dt,
-                    stiffness,
-                    damping,
-                    eps,
-                    still,
-                );
-            }
-            (entry.1, entry.2)
-        } else {
-            bank.springs.push((key, target, 0.0, cur_frame));
-            (target, 0.0)
-        };
-        if active {
-            bank.active = true;
-        }
-        out
-    })
-}
-
-pub fn spring_step(key: u64, target: f32, stiffness: f32, damping: f32) -> (f32, f32) {
-    spring_step_inner(key, target, stiffness, damping, 0.002, false)
-}
-
-pub fn spring_step_snap(
-    key: u64,
-    target: f32,
-    stiffness: f32,
-    damping: f32,
-    snap_now: bool,
-) -> (f32, f32) {
-    spring_step_inner(key, target, stiffness, damping, 0.002, snap_now)
-}
-
-pub fn spring_step_px(
-    key: u64,
-    target: f32,
-    stiffness: f32,
-    damping: f32,
-    snap_now: bool,
-) -> (f32, f32) {
-    spring_step_inner(key, target, stiffness, damping, 0.15, snap_now)
-}
-
-pub fn anim_step(key: u64, target: f32, rate: f32) -> f32 {
-    ANIM.with(|b| {
-        let mut bank = b.borrow_mut();
-        let cur_frame = bank.frame;
-        let still = bank.still;
-        let dt = bank.dt;
-        let mut active = false;
-        let out = if let Some(entry) = bank.entries.iter_mut().find(|e| e.0 == key) {
-            entry.2 = cur_frame;
-            if still || (entry.1 - target).abs() < 0.003 {
-                entry.1 = target;
-            } else {
-                entry.1 += (target - entry.1) * (1.0 - (-rate * dt).exp());
-                if (entry.1 - target).abs() < 0.003 {
-                    entry.1 = target;
-                } else {
-                    active = true;
-                }
-            }
-            entry.1
-        } else {
-            bank.entries.push((key, target, cur_frame));
-            target
-        };
-        if active {
-            bank.active = true;
-        }
-        out
-    })
-}
-
-pub fn anim_step_from(key: u64, init: f32, target: f32, rate: f32) -> f32 {
-    ANIM.with(|b| {
-        let mut bank = b.borrow_mut();
-        let cur_frame = bank.frame;
-        let still = bank.still;
-        let dt = bank.dt;
-        let mut active = false;
-        let out = if let Some(entry) = bank.entries.iter_mut().find(|e| e.0 == key) {
-            entry.2 = cur_frame;
-            if still || (entry.1 - target).abs() < 0.003 {
-                entry.1 = target;
-            } else {
-                entry.1 += (target - entry.1) * (1.0 - (-rate * dt).exp());
-                if (entry.1 - target).abs() < 0.003 {
-                    entry.1 = target;
-                } else {
-                    active = true;
-                }
-            }
-            entry.1
-        } else {
-            let start = if still { target } else { init };
-            bank.entries.push((key, start, cur_frame));
-            if !still && (start - target).abs() >= 0.003 {
-                active = true;
-            }
-            start
-        };
-        if active {
-            bank.active = true;
-        }
-        out
-    })
-}
-
-pub fn anim_key(salt: u64, r: Rect) -> u64 {
-    let x = (r.x.round() as i32 as u64) & 0xFFFF;
-    let y = (r.y.round() as i32 as u64) & 0xFFFF;
-    let w = (r.w.round() as i32 as u64) & 0xFFFF;
-    (salt << 32) ^ (x << 16) ^ y ^ (w << 8)
-}
-
-pub fn scale_stop_labels() -> Vec<String> {
-    UI_SCALE_STOPS.iter().map(|s| format!("{s}%")).collect()
-}
-
-// ── Navigation, Overlays, Actions & Paint Tokens ──
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -306,11 +76,6 @@ pub enum Overlay {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditField {
-    CustomHex,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Startup {
     Checking,
     Enabled(bool),
@@ -337,108 +102,16 @@ pub enum UiAction {
     CopyExePath,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Paint {
-    pub bg: u32,
-    pub panel: u32,
-    pub sidebar: u32,
-    pub raised: u32,
-    pub fg: u32,
-    pub muted: u32,
-    pub line: u32,
-    pub edge: u32,
-    pub accent: u32,
-    pub family: u32,
-    pub custom_border: bool,
-    pub ok: u32,
-    pub warn: u32,
-    pub err: u32,
-    pub dark: bool,
-    pub solid: bool,
-    pub still: bool,
-}
-
-impl Paint {
-    pub fn from_theme(theme: Theme, acc: Accessibility, layered: bool) -> Self {
-        let [bg, panel, fg, accent, sidebar, raised, edge, family] = theme.resolved_colors();
-        let dark = theme::is_dark(bg);
-        let solid = theme.reduce_transparency || acc.solid || acc.high_contrast || !layered;
-        let still = theme.reduce_motion || acc.still || acc.high_contrast;
-        let custom_border = theme.has_custom_border();
-        let muted = theme::blend(fg, panel, if dark { 0.32 } else { 0.40 });
-        let line = if custom_border {
-            theme::blend(panel, edge, 0.56)
-        } else {
-            theme::blend(panel, fg, if dark { 0.16 } else { 0.14 })
-        };
-        // Fixed semantic tokens (NEVER affected by Accent Hue Shift!)
-        let ok = if dark { 0x34_d399 } else { 0x0f_9d58 };
-        let warn = if dark { 0xfb_bf24 } else { 0xb4_5309 };
-        let err = if dark { 0xf8_7171 } else { 0xdc_2626 };
-        Self {
-            bg,
-            panel,
-            sidebar,
-            raised,
-            fg,
-            muted,
-            line,
-            edge,
-            accent,
-            family,
-            custom_border,
-            ok,
-            warn,
-            err,
-            dark,
-            solid,
-            still,
-        }
-    }
-}
-
-pub struct ActiveEdit {
-    pub field: EditField,
-    pub text: String,
-    pub original: String,
-    pub cursor: usize,
-    pub anchor: usize,
-    pub drag_selecting: bool,
-    pub caret_blink_at: Instant,
-}
-
-impl ActiveEdit {
-    pub fn selection(&self) -> (usize, usize) {
-        let a = self.anchor.min(self.text.len());
-        let c = self.cursor.min(self.text.len());
-        (a.min(c), a.max(c))
-    }
-
-    pub fn delete_selection(&mut self) -> bool {
-        let (lo, hi) = self.selection();
-        if lo < hi {
-            self.text.drain(lo..hi);
-            self.cursor = lo;
-            self.anchor = lo;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 pub struct UiState {
     pub settings: Settings,
     pub page: Page,
     pub overlay: Overlay,
     pub win_startup: Startup,
     pub steamvr_startup: Startup,
-    pub active_edit: Option<ActiveEdit>,
-    pub drag_slider: Option<&'static str>,
-    pub color_slot: usize,
-    pub color_popup: Option<usize>,
-    pub color_popup_backdrop_pressed: bool,
-    pub picker_hsv: Option<(usize, f32, f32, f32)>,
+    pub kit: UiKit,
+    pub appearance: AppearanceState,
+    pub options_modal: ModalState,
+    pub ime_preedit: Option<String>,
     pub notice: String,
     pub notice_until: Option<Instant>,
     pub confirm_quit_until: Option<Instant>,
@@ -446,22 +119,14 @@ pub struct UiState {
     pub lens_vel: f32,
     pub lens_at: Instant,
     pub animating: bool,
-    pub focus_idx: Option<usize>,
-    pub by_keyboard: bool,
+    pub last_route: (Page, Overlay),
     pub header_controls: Vec<Rect>,
     pub modal_rect: Option<Rect>,
-    pub modal_offset: (f32, f32),
-    pub modal_drag_anchor: Option<(f32, f32, f32, f32)>,
-    pub modal_backdrop_pressed: bool,
     pub last_hover_ibeam: bool,
     pub last_hover_hand: bool,
-    pub hover_input_this_frame: bool,
-    pub input_hit_this_frame: bool,
-    pub caret_blink_visible: bool,
     pub log_scroll: f32,
     pub out_list_scroll: f32,
     pub in_list_scroll: f32,
-    pub scroll_drag: Option<(&'static str, f32, f32)>,
     pub offset_secs: i64,
 }
 
@@ -473,12 +138,10 @@ impl UiState {
             overlay: Overlay::None,
             win_startup: Startup::Checking,
             steamvr_startup: Startup::Checking,
-            active_edit: None,
-            drag_slider: None,
-            color_slot: 3,
-            color_popup: None,
-            color_popup_backdrop_pressed: false,
-            picker_hsv: None,
+            kit: UiKit::new(),
+            appearance: AppearanceState::default(),
+            options_modal: ModalState::default(),
+            ime_preedit: None,
             notice: String::new(),
             notice_until: None,
             confirm_quit_until: None,
@@ -486,24 +149,35 @@ impl UiState {
             lens_vel: 0.0,
             lens_at: Instant::now(),
             animating: false,
-            focus_idx: None,
-            by_keyboard: false,
+            last_route: (Page::Overview, Overlay::None),
             header_controls: Vec::new(),
             modal_rect: None,
-            modal_offset: (0.0, 0.0),
-            modal_drag_anchor: None,
-            modal_backdrop_pressed: false,
             last_hover_ibeam: false,
             last_hover_hand: false,
-            hover_input_this_frame: false,
-            input_hit_this_frame: false,
-            caret_blink_visible: true,
             log_scroll: 0.0,
             out_list_scroll: 0.0,
             in_list_scroll: 0.0,
-            scroll_drag: None,
             offset_secs,
         }
+    }
+
+    pub fn is_editing_text(&self) -> bool {
+        self.appearance.hex_edit.is_some()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.kit.drag_slider.is_some()
+            || self.kit.scroll_drag.is_some()
+            || self.appearance.modal.drag_anchor.is_some()
+            || self.options_modal.drag_anchor.is_some()
+    }
+
+    pub fn on_window_blur(&mut self) {
+        let _ = self.appearance.commit_hex(&mut self.settings.theme);
+        self.ime_preedit = None;
+        self.kit.release_drags();
+        self.appearance.modal.end_drag();
+        self.options_modal.end_drag();
     }
 
     pub fn set_notice(&mut self, msg: impl Into<String>, now: Instant) {
@@ -522,12 +196,16 @@ impl UiState {
             self.confirm_quit_until = None;
             changed = true;
         }
-        if let Some(ed) = &self.active_edit {
+        if let Some(ed) = self.appearance.hex_edit.as_ref() {
             let phase = self.settings.theme.reduce_motion
                 || ed.drag_selecting
-                || (now.saturating_duration_since(ed.caret_blink_at).as_millis() / 530).is_multiple_of(2);
-            if phase != self.caret_blink_visible {
-                self.caret_blink_visible = phase;
+                || (now
+                    .saturating_duration_since(ed.caret_blink_at)
+                    .as_millis()
+                    / 530)
+                    .is_multiple_of(2);
+            if phase != self.kit.caret_blink_visible {
+                self.kit.caret_blink_visible = phase;
                 changed = true;
             }
         }
@@ -538,16 +216,14 @@ impl UiState {
         (self.lens_y - self.page.nav_y()).abs() > 0.15
             || self.lens_vel.abs() > 1.2
             || self.animating
-            || self.drag_slider.is_some()
-            || self.modal_drag_anchor.is_some()
-            || self.scroll_drag.is_some()
+            || self.is_dragging()
     }
 
     pub fn go(&mut self, page: Page) {
         if self.page != page {
-            self.commit_edit();
+            let _ = self.appearance.commit_hex(&mut self.settings.theme);
             self.page = page;
-            self.focus_idx = None;
+            self.kit.focus.clear();
             self.log_scroll = 0.0;
         }
     }
@@ -563,141 +239,71 @@ impl UiState {
         }
     }
 
-    pub fn begin_edit(&mut self, field: EditField, initial: String, now: Instant) {
-        let len = initial.len();
-        self.caret_blink_visible = true;
-        self.active_edit = Some(ActiveEdit {
-            field,
-            original: initial.clone(),
-            text: initial,
-            cursor: len,
-            anchor: 0,
-            drag_selecting: false,
-            caret_blink_at: now,
-        });
-    }
-
-    pub fn commit_edit(&mut self) {
-        let Some(ed) = self.active_edit.take() else {
-            return;
-        };
-        if ed.field == EditField::CustomHex {
-            let hex = ed.text.trim().trim_start_matches('#');
-            if hex.len() == 6
-                && let Ok(val) = u32::from_str_radix(hex, 16)
-            {
-                let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
-                self.settings.theme.set_color_slot(slot, val);
-                let (h, s, v) = theme::rgb_to_hsv(val);
-                self.picker_hsv = Some((slot, h, s, v));
-            }
-        }
-    }
-
-    fn apply_live_hex(&mut self) {
-        let Some(ed) = &self.active_edit else { return };
-        if ed.field == EditField::CustomHex {
-            let hex = ed.text.trim().trim_start_matches('#');
-            if hex.len() == 6
-                && let Ok(val) = u32::from_str_radix(hex, 16)
-            {
-                let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
-                self.settings.theme.set_color_slot(slot, val);
-                let (h, s, v) = theme::rgb_to_hsv(val);
-                self.picker_hsv = Some((slot, h, s, v));
-            }
-        }
-    }
-
     pub fn on_char(&mut self, ch: char, now: Instant) {
-        if let Some(ed) = &mut self.active_edit {
-            if !(ch.is_ascii_hexdigit() || ch == '#') {
-                return;
-            }
-            ed.delete_selection();
-            if ed.text.len() < 7 {
-                let pos = ed.cursor.min(ed.text.len());
-                ed.text.insert(pos, ch);
-                ed.cursor = pos + ch.len_utf8();
-                ed.anchor = ed.cursor;
-                ed.caret_blink_at = now;
-                self.caret_blink_visible = true;
-                self.apply_live_hex();
-            }
+        if let Some(ed) = self.appearance.hex_edit.as_mut()
+            && ed.insert_char(ch, now)
+        {
+            self.kit.caret_blink_visible = true;
+            let _ = self.appearance.sync_live_hex(&mut self.settings.theme);
         }
     }
 
     pub fn on_key(&mut self, key: Key, clipboard: Option<&str>, now: Instant) -> UiAction {
-        if let Some(ed) = &mut self.active_edit {
-            self.caret_blink_visible = true;
-            match key {
-                Key::Escape => {
-                    let prev = self.active_edit.take();
-                    if let Some(ed) = prev {
-                        let hex = ed.original.trim().trim_start_matches('#');
-                        if hex.len() == 6
-                            && let Ok(val) = u32::from_str_radix(hex, 16)
-                        {
-                            let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
-                            self.settings.theme.set_color_slot(slot, val);
-                        }
-                    }
-                    return UiAction::None;
+        if let Some(ed) = self.appearance.hex_edit.as_mut() {
+            self.kit.caret_blink_visible = true;
+            if key == Key::Paste {
+                if let Some(clip) = clipboard {
+                    let clean: String = clip.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                    ed.insert_str(&clean, now);
+                } else {
+                    let _ = ed.on_key(Key::Paste, now);
                 }
-                Key::Enter => {
-                    self.commit_edit();
-                    return UiAction::None;
-                }
-                Key::Backspace => {
-                    if !ed.delete_selection() && ed.cursor > 0 {
-                        ed.cursor -= 1;
-                        ed.text.remove(ed.cursor);
-                        ed.anchor = ed.cursor;
-                    }
-                    ed.caret_blink_at = now;
-                    self.apply_live_hex();
-                    return UiAction::None;
-                }
-                Key::Delete => {
-                    if !ed.delete_selection() && ed.cursor < ed.text.len() {
-                        ed.text.remove(ed.cursor);
-                        ed.anchor = ed.cursor;
-                    }
-                    ed.caret_blink_at = now;
-                    self.apply_live_hex();
-                    return UiAction::None;
-                }
-                Key::SelectAll => {
-                    ed.anchor = 0;
-                    ed.cursor = ed.text.len();
-                    return UiAction::None;
-                }
-                Key::Paste => {
-                    if let Some(clip) = clipboard {
-                        ed.delete_selection();
-                        for ch in clip.chars().filter(|c| c.is_ascii_hexdigit() || *c == '#').take(7) {
-                            if ed.text.len() < 7 {
-                                ed.text.push(ch);
-                            }
-                        }
-                        ed.cursor = ed.text.len();
-                        ed.anchor = ed.cursor;
-                        self.apply_live_hex();
-                    }
-                    return UiAction::None;
-                }
-                _ => return UiAction::None,
+                let _ = self.appearance.sync_live_hex(&mut self.settings.theme);
+                return UiAction::None;
             }
+            if matches!(key, Key::Tab | Key::BackTab) {
+                let _ = self.appearance.commit_hex(&mut self.settings.theme);
+                let _ = self.kit.focus.on_key(key, false);
+                return UiAction::None;
+            }
+            match ed.on_key(key, now) {
+                EditKeyOutcome::Commit => {
+                    let _ = self.appearance.commit_hex(&mut self.settings.theme);
+                }
+                EditKeyOutcome::Cancel => {
+                    let orig = ed.original.clone();
+                    self.appearance.hex_edit = None;
+                    let hex = orig.trim().trim_start_matches('#');
+                    if hex.len() == 6
+                        && let Ok(val) = u32::from_str_radix(hex, 16)
+                    {
+                        let slot = self.appearance.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
+                        self.settings.theme.set_color_slot(slot, val);
+                        let (h, s, v) = theme::rgb_to_hsv(val);
+                        self.appearance.picker_hsv = Some((slot, h, s, v));
+                    }
+                }
+                EditKeyOutcome::Modified => {
+                    let _ = self.appearance.sync_live_hex(&mut self.settings.theme);
+                }
+                EditKeyOutcome::Ignored => {}
+            }
+            return UiAction::None;
         }
 
         match key {
             Key::Escape => {
-                if self.color_popup.is_some() {
-                    self.color_popup = None;
+                if self.overlay == Overlay::Appearance {
+                    if self.appearance.handle_escape() {
+                        self.overlay = Overlay::None;
+                        self.modal_rect = None;
+                        self.kit.focus.clear();
+                    }
                     UiAction::None
                 } else if self.overlay != Overlay::None {
                     self.overlay = Overlay::None;
-                    self.focus_idx = None;
+                    self.modal_rect = None;
+                    self.kit.focus.clear();
                     UiAction::None
                 } else {
                     UiAction::Hide
@@ -705,13 +311,11 @@ impl UiState {
             }
             Key::NextPage if self.overlay == Overlay::None => {
                 let idx = Page::ALL.iter().position(|&p| p == self.page).unwrap_or(0);
-                self.by_keyboard = true;
                 self.go(Page::ALL[(idx + 1) % Page::ALL.len()]);
                 UiAction::None
             }
             Key::PreviousPage if self.overlay == Overlay::None => {
                 let idx = Page::ALL.iter().position(|&p| p == self.page).unwrap_or(0);
-                self.by_keyboard = true;
                 self.go(Page::ALL[(idx + Page::ALL.len() - 1) % Page::ALL.len()]);
                 UiAction::None
             }
@@ -729,16 +333,10 @@ impl UiState {
                 UiAction::None
             }
             Key::Screenshot => UiAction::CopyScreenshot,
-            Key::Tab | Key::BackTab => {
-                self.by_keyboard = true;
-                let step = if key == Key::Tab { 1isize } else { -1 };
-                self.focus_idx = Some(match self.focus_idx {
-                    None => 0,
-                    Some(i) => i.saturating_add_signed(step),
-                });
+            other => {
+                let _ = self.kit.focus.on_key(other, false);
                 UiAction::None
             }
-            _ => UiAction::None,
         }
     }
 
@@ -746,41 +344,39 @@ impl UiState {
         &mut self,
         cv: &mut Canvas,
         snap: &AppSnapshot,
-        inp: InputState,
+        raw_inp: InputState,
         layered: bool,
     ) -> UiAction {
-        if inp.pressed || inp.clicked {
-            self.by_keyboard = false;
+        let route_before = (self.page, self.overlay);
+        if self.overlay != Overlay::Appearance {
+            self.appearance.reset_transient();
         }
-        self.hover_input_this_frame = false;
-        self.input_hit_this_frame = false;
-        if self.overlay == Overlay::None {
-            self.modal_offset = (0.0, 0.0);
-            self.modal_drag_anchor = None;
-            self.modal_backdrop_pressed = false;
-            self.color_popup = None;
-            self.color_popup_backdrop_pressed = false;
+        if self.overlay != Overlay::Options {
+            self.options_modal.reset();
         }
+
         let p = Paint::from_theme(self.settings.theme, cv.accessibility, layered);
+        let inp = self.kit.begin_frame(raw_inp, p.still);
         let (wpx, hpx) = cv.size();
         let scale = cv.scale();
         let (lw, lh) = (wpx as f32 / scale, hpx as f32 / scale);
 
         let modal_open = self.overlay != Overlay::None;
-        if !modal_open && inp.clicked {
+        if !modal_open {
             for page in Page::ALL {
                 let cy = page.nav_y();
-                if Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0).contains(inp.mx, inp.my) {
+                let r = Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0);
+                if inp.clicked_in(r) {
                     self.go(page);
                     break;
                 }
             }
         }
+
         let target_y = self.page.nav_y();
         let dt = inp.now.saturating_duration_since(self.lens_at).as_secs_f32();
         self.lens_at = inp.now;
-        anim_begin(dt, p.still);
-        let lens_moving = integrate_spring(
+        let _lens_moving = integrate_spring(
             &mut self.lens_y,
             &mut self.lens_vel,
             target_y,
@@ -790,9 +386,6 @@ impl UiState {
             0.15,
             p.still,
         );
-        if lens_moving {
-            ANIM.with(|b| b.borrow_mut().active = true);
-        }
 
         let skip_desktop_planes = cv.live_desktop && !p.solid;
         let need_content = !skip_desktop_planes;
@@ -806,12 +399,6 @@ impl UiState {
             need_surfaces,
         );
 
-        let ch = |c: u32, n: u32| ((c >> n) & 255) as f32 / 255.0;
-        let over_chrome = cv.window_active
-            && !p.still
-            && self.overlay == Overlay::None
-            && (inp.mx < RAIL_W || inp.my < HEADER_H);
-
         let (pill_dot, pill_text) = match snap.override_mode {
             OverrideMode::ForceOn => (p.warn, "Force On".to_string()),
             OverrideMode::ForceOff => (p.warn, "Force Off".to_string()),
@@ -821,9 +408,10 @@ impl UiState {
                     (p.ok, format!("Worn · {}", fmt_num(snap.sensor.avg_prox)))
                 }
                 Some(true) => (p.ok, "Worn · Active".to_string()),
-                Some(false) if snap.sensor.hid_streaming => {
-                    (p.muted, format!("Off-Head · {}", fmt_num(snap.sensor.avg_prox)))
-                }
+                Some(false) if snap.sensor.hid_streaming => (
+                    p.muted,
+                    format!("Off-Head · {}", fmt_num(snap.sensor.avg_prox)),
+                ),
                 Some(false) => (p.muted, "Off-Head · Gated".to_string()),
                 None => (p.warn, "Waiting…".to_string()),
             },
@@ -833,77 +421,36 @@ impl UiState {
         let pill_w = (cv.measure(Font::Semibold, 13.0, &pill_text) + 42.0).clamp(112.0, 196.0);
         let pill_x = toolbar_x - pill_w - 12.0;
 
-        cv.glass = [
-            wpx as f32,
-            hpx as f32,
+        cv.uniforms = FrameUniforms::from_theme_paint(
+            wpx as u32,
+            hpx as u32,
             scale,
-            if p.dark { 1.0 } else { 0.0 },
-            if p.solid {
-                1.0
-            } else {
-                f32::from(self.settings.theme.background_opacity) / 100.0
-            },
-            if cv.window_active { 1.0 } else { 0.0 },
-            self.lens_y,
-            if over_chrome {
-                if inp.down { 1.0 } else { 0.62 }
-            } else {
-                0.0
-            },
-            ch(p.accent, 16),
-            ch(p.accent, 8),
-            ch(p.accent, 0),
-            f32::from(self.settings.theme.background_blur) / 100.0,
-            ch(p.edge, 16),
-            ch(p.edge, 8),
-            ch(p.edge, 0),
-            if p.custom_border { 0.92 } else { 0.0 },
+            self.settings.theme,
+            p,
+            cv.window_active,
+            (inp.mx, inp.my),
             RAIL_W,
-            toolbar_x + toolbar_w * 0.5,
-            toolbar_w * 0.5,
-            inp.my,
-            inp.mx,
-            if p.solid { 1.0 } else { 0.0 },
-            pill_x + pill_w * 0.5,
-            pill_w * 0.5,
-            f32::from(self.settings.theme.glass_refraction) / 100.0,
-            f32::from(self.settings.theme.glass_dispersion) / 100.0,
-            f32::from(self.settings.theme.glass_depth) / 100.0,
-            0.0,
-            0.0,
-            ch(p.bg, 16),
-            ch(p.bg, 8),
-            ch(p.bg, 0),
-        ];
+            8.0,
+            GlassCorner::Squircle,
+        );
 
         if need_content && !p.solid {
             cv.ambient_wash(140.0, 120.0, 360.0, p.accent, if p.dark { 22 } else { 14 });
-            cv.ambient_wash(lw - 180.0, lh - 120.0, 420.0, p.family, if p.dark { 18 } else { 11 });
+            cv.ambient_wash(
+                lw - 180.0,
+                lh - 120.0,
+                420.0,
+                p.secondary,
+                if p.dark { 18 } else { 11 },
+            );
             cv.ambient_wash(lw * 0.55, 80.0, 300.0, p.accent, if p.dark { 12 } else { 8 });
         }
 
         cv.begin_ink_layer(!p.solid);
-        if modal_open && skip_desktop_planes
-            && let Some(clip) = overlays::modal_backdrop_clip(self, lw, lh) {
-                cv.set_surface_clip(clip);
-            }
 
-        let bg_inp = if modal_open {
-            InputState {
-                mx: -999.0,
-                my: -999.0,
-                pressed: false,
-                down: false,
-                clicked: false,
-                wheel: 0.0,
-                ctrl: false,
-                now: inp.now,
-            }
-        } else {
-            inp
-        };
+        let bg_inp = if modal_open { inp.masked() } else { inp };
 
-        // Floating Sidebar Rail + Elastic ActiveBlob Capsule (NO side accent bars!)
+        // Floating Sidebar Rail + Elastic ActiveBlob Capsule (zero vertical left bars!)
         let lens_speed = self.lens_vel.abs();
         let lens_motion = (lens_speed / 900.0).clamp(0.0, 1.0);
         let lens_stretch_y = (lens_speed * 0.014).min(15.0);
@@ -923,14 +470,35 @@ impl UiState {
                 theme::blend(p.sidebar, p.accent, if p.dark { 0.22 } else { 0.16 }),
                 255,
             );
-            cv.rounded(Rect::new(toolbar_x, 14.0, toolbar_w, 36.0), 18.0, p.raised, 255);
-            cv.ring_alpha(Rect::new(toolbar_x, 14.0, toolbar_w, 36.0), 18.0, 1.0, p.line, 255);
+            cv.rounded(
+                Rect::new(toolbar_x, 14.0, toolbar_w, 36.0),
+                18.0,
+                p.raised,
+                255,
+            );
+            cv.ring_alpha(
+                Rect::new(toolbar_x, 14.0, toolbar_w, 36.0),
+                18.0,
+                1.0,
+                p.line,
+                255,
+            );
             cv.rounded(Rect::new(pill_x, 14.0, pill_w, 36.0), 18.0, p.raised, 255);
-            cv.ring_alpha(Rect::new(pill_x, 14.0, pill_w, 36.0), 18.0, 1.0, p.line, 255);
+            cv.ring_alpha(
+                Rect::new(pill_x, 14.0, pill_w, 36.0),
+                18.0,
+                1.0,
+                p.line,
+                255,
+            );
         } else {
-            let rail_hov = anim_step(
+            let rail_hov = self.kit.anim.step(
                 0x51de_ba01,
-                if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W { 0.45 } else { 0.0 },
+                if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W {
+                    0.45
+                } else {
+                    0.0
+                },
                 14.0,
             );
             cv.push_glass(
@@ -947,8 +515,15 @@ impl UiState {
                 1.0,
             );
             let blob_in = blob_r.contains(bg_inp.mx, bg_inp.my);
-            let blob_hov = anim_step(0x51de_b10b, if blob_in { 1.0 } else { 0.0 }, 20.0);
-            let blob_prs = anim_step(0x51de_b10c, if blob_in && bg_inp.down { 1.0 } else { 0.0 }, 30.0);
+            let blob_hov = self
+                .kit
+                .anim
+                .step(0x51de_b10b, if blob_in { 1.0 } else { 0.0 }, 20.0);
+            let blob_prs = self.kit.anim.step(
+                0x51de_b10c,
+                if blob_in && bg_inp.down { 1.0 } else { 0.0 },
+                30.0,
+            );
             let blob_tint = theme::blend(p.sidebar, p.accent, if p.dark { 0.34 } else { 0.24 });
             cv.push_glass(
                 blob_r.inflate(-blob_prs),
@@ -999,29 +574,8 @@ impl UiState {
             action = page_act;
         }
 
-        // Toast notification capsule
         if !self.notice.is_empty() && !modal_open {
-            let tw = (cv.measure(Font::Semibold, 12.5, &self.notice) + 28.0).clamp(140.0, 460.0);
-            let toast = Rect::new(lw - tw - 24.0, lh - 40.0, tw, 28.0);
-            if p.solid {
-                cv.rounded_ink(toast, 14.0, p.panel, 240);
-                cv.ring_alpha(toast, 14.0, 1.0, p.accent, 190);
-            } else {
-                cv.push_glass(
-                    toast,
-                    14.0,
-                    GlassCorner::Capsule,
-                    GlassKind::Capsule,
-                    3,
-                    p.panel,
-                    0.62,
-                    0.0,
-                    0.0,
-                    1.0,
-                    1.0,
-                );
-            }
-            cv.text_clip(Font::Semibold, 12.5, toast, p.fg, &self.notice, true);
+            lg_ui::draw_toast(cv, p, lw, lh, &self.notice);
         }
 
         self.modal_rect = None;
@@ -1032,32 +586,32 @@ impl UiState {
             }
         }
 
-        if inp.pressed && !self.input_hit_this_frame && self.active_edit.is_some() {
-            self.commit_edit();
+        if inp.pressed && !self.kit.input_hit && self.appearance.hex_edit.is_some() {
+            let _ = self.appearance.commit_hex(&mut self.settings.theme);
         }
 
         if !inp.down {
-            self.drag_slider = None;
-            self.modal_drag_anchor = None;
-            self.modal_backdrop_pressed = false;
-            self.color_popup_backdrop_pressed = false;
-            self.scroll_drag = None;
-            if let Some(ed) = &mut self.active_edit {
+            self.kit.release_drags();
+            self.appearance.modal.end_drag();
+            self.options_modal.end_drag();
+            if let Some(ed) = self.appearance.hex_edit.as_mut() {
                 ed.drag_selecting = false;
             }
         }
-        self.animating = anim_end();
 
-        self.last_hover_ibeam = self.hover_input_this_frame;
+        let route_after = (self.page, self.overlay);
+        let route_changed = route_after != route_before;
+        self.last_route = route_after;
+        self.animating = self.kit.end_frame(cv, p, lw, lh, route_changed);
+
+        self.last_hover_ibeam = self.kit.hover_input
+            || self
+                .appearance
+                .hex_edit
+                .as_ref()
+                .is_some_and(|e| e.drag_selecting);
         self.last_hover_hand =
             !self.last_hover_ibeam && cv.controls.iter().any(|r| r.contains(inp.mx, inp.my));
-
-        if self.by_keyboard && !cv.controls.is_empty() {
-            let idx = self.focus_idx.unwrap_or(0) % cv.controls.len();
-            self.focus_idx = Some(idx);
-            let fr = cv.controls[idx];
-            cv.ring(fr.inflate(1.5), (fr.h * 0.35).min(12.0), 1.8, p.accent);
-        }
 
         action
     }
@@ -1080,7 +634,7 @@ impl UiState {
         cv.text(Font::Semibold, 11.0, 22.0, 70.0, muted, "CONTROL");
         cv.text(Font::Semibold, 11.0, 22.0, 256.0, muted, "SYSTEM");
 
-        // Gliding Liquid Glass hover pill on inactive nav rows
+        // Gliding Liquid Glass hover pill on inactive nav rows (zero vertical bars)
         let mut hov_y = None;
         for page in Page::ALL {
             let cy = page.nav_y();
@@ -1090,17 +644,20 @@ impl UiState {
                 break;
             }
         }
-        let prev_vis = anim_peek(0x51de_4001).unwrap_or(0.0);
-        let hov_vis = anim_step(0x51de_4001, if hov_y.is_some() { 1.0 } else { 0.0 }, 22.0);
-        let hov_pt = anim_step(
+        let prev_vis = self.kit.anim.peek(0x51de_4001).unwrap_or(0.0);
+        let hov_vis = self
+            .kit
+            .anim
+            .step(0x51de_4001, if hov_y.is_some() { 1.0 } else { 0.0 }, 22.0);
+        let hov_pt = self.kit.anim.step(
             0x51de_4003,
             if hov_y.is_some() && inp.down { 1.0 } else { 0.0 },
             32.0,
         );
         let target = hov_y
-            .or_else(|| spring_peek(0x51de_4002))
+            .or_else(|| self.kit.anim.spring_peek(0x51de_4002))
             .unwrap_or(self.page.nav_y());
-        let (hy, hvel) = spring_step_px(
+        let (hy, hvel) = self.kit.anim.spring_px(
             0x51de_4002,
             target,
             360.0,
@@ -1109,8 +666,13 @@ impl UiState {
         );
         if hov_vis > 0.01 {
             let stretch = (hvel.abs() * 0.008).min(7.0);
-            let hr = Rect::new(12.0, hy - 17.0 - stretch * 0.5, RAIL_W - 24.0, 34.0 + stretch)
-                .inflate(-0.8 * hov_pt);
+            let hr = Rect::new(
+                12.0,
+                hy - 17.0 - stretch * 0.5,
+                RAIL_W - 24.0,
+                34.0 + stretch,
+            )
+            .inflate(-0.8 * hov_pt);
             if p.solid {
                 cv.rounded(hr, 10.0, ink, ((15.0 + 17.0 * hov_pt) * hov_vis) as u8);
             } else {
@@ -1142,14 +704,20 @@ impl UiState {
             );
             draw_nav_icon(cv, page, 24.0, cy - 8.0, icon_col);
             cv.text_clip(
-                if prox > 0.5 { Font::Semibold } else { Font::Regular },
+                if prox > 0.5 {
+                    Font::Semibold
+                } else {
+                    Font::Regular
+                },
                 13.5,
                 Rect::new(48.0, cy - 12.0, 134.0, 24.0),
                 ink,
                 page.label(),
                 false,
             );
-            if page == Page::Sensor && (snap.sensor.hid_streaming || snap.sensor.openvr_connected) {
+            if page == Page::Sensor
+                && (snap.sensor.hid_streaming || snap.sensor.openvr_connected)
+            {
                 cv.dot(
                     RAIL_W - 24.0,
                     cy,
@@ -1195,9 +763,17 @@ impl UiState {
         } else {
             format!("v{}", env!("CARGO_PKG_VERSION"))
         };
-        cv.text_right(Font::Mono, 11.0, RAIL_W - 18.0, sep_y + 13.0, muted, &rate_str);
+        cv.text_right(
+            Font::Mono,
+            11.0,
+            RAIL_W - 18.0,
+            sep_y + 13.0,
+            muted,
+            &rate_str,
+        );
 
         if draw_btn(
+            self,
             cv,
             p,
             Rect::new(16.0, lh - 44.0, RAIL_W - 32.0, 30.0),
@@ -1229,7 +805,14 @@ impl UiState {
         let mut act = UiAction::None;
         let ink = if p.dark { 0xf7_f7fa } else { 0x16_1820 };
 
-        cv.text(Font::Semibold, 21.5, RAIL_W + 24.0, 19.0, ink, self.page.title());
+        cv.text(
+            Font::Semibold,
+            21.5,
+            RAIL_W + 24.0,
+            19.0,
+            ink,
+            self.page.title(),
+        );
         cv.fill_ink(
             Rect::new(RAIL_W, HEADER_H, lw - RAIL_W, 1.0),
             ink,
@@ -1242,8 +825,15 @@ impl UiState {
         let pill_r = Rect::new(pill_x, 14.0, pill_w, 36.0);
         cv.register(pill_r);
         let pill_hov = pill_r.contains(inp.mx, inp.my);
-        let pill_ht = anim_step(0xca01, if pill_hov { 1.0 } else { 0.0 }, 20.0);
-        let pill_pt = anim_step(0xca02, if pill_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
+        let pill_ht = self
+            .kit
+            .anim
+            .step(0xca01, if pill_hov { 1.0 } else { 0.0 }, 20.0);
+        let pill_pt = self.kit.anim.step(
+            0xca02,
+            if pill_hov && inp.down { 1.0 } else { 0.0 },
+            32.0,
+        );
         if !p.solid {
             cv.push_glass(
                 pill_r.inflate(-pill_pt),
@@ -1259,7 +849,12 @@ impl UiState {
                 1.0 + 0.14 * pill_pt,
             );
         } else if pill_ht > 0.01 {
-            cv.rounded_ink(pill_r, 18.0, ink, ((15.0 + 17.0 * pill_pt) * pill_ht) as u8);
+            cv.rounded_ink(
+                pill_r,
+                18.0,
+                ink,
+                ((15.0 + 17.0 * pill_pt) * pill_ht) as u8,
+            );
         }
         cv.dot(pill_r.x + 16.0, pill_r.y + 18.0, 3.8, pill_dot);
         cv.text_clip(
@@ -1270,15 +865,22 @@ impl UiState {
             pill_text,
             false,
         );
-        if pill_hov && inp.clicked {
+        if inp.clicked_in(pill_r) {
             self.go(Page::Overview);
         }
 
         // Grouped action capsule: Options | Appearance
         let toolbar_r = Rect::new(toolbar_x, 14.0, toolbar_w, 36.0);
         let tb_hov = toolbar_r.contains(inp.mx, inp.my);
-        let tb_ht = anim_step(0xca03, if tb_hov { 1.0 } else { 0.0 }, 18.0);
-        let tb_pt = anim_step(0xca04, if tb_hov && inp.down { 1.0 } else { 0.0 }, 30.0);
+        let tb_ht = self
+            .kit
+            .anim
+            .step(0xca03, if tb_hov { 1.0 } else { 0.0 }, 18.0);
+        let tb_pt = self.kit.anim.step(
+            0xca04,
+            if tb_hov && inp.down { 1.0 } else { 0.0 },
+            30.0,
+        );
         if !p.solid {
             cv.push_glass(
                 toolbar_r,
@@ -1307,18 +909,32 @@ impl UiState {
             .iter()
             .find(|(r, _, _)| r.contains(inp.mx, inp.my))
             .map(|(r, _, _)| *r);
-        let prev_vis = anim_peek(0xca10).unwrap_or(0.0);
-        let tb_vis = anim_step(0xca10, if hovered_half.is_some() { 1.0 } else { 0.0 }, 22.0);
-        let tb_prs = anim_step(
+        let prev_vis = self.kit.anim.peek(0xca10).unwrap_or(0.0);
+        let tb_vis = self.kit.anim.step(
+            0xca10,
+            if hovered_half.is_some() { 1.0 } else { 0.0 },
+            22.0,
+        );
+        let tb_prs = self.kit.anim.step(
             0xca13,
-            if hovered_half.is_some() && inp.down { 1.0 } else { 0.0 },
+            if hovered_half.is_some() && inp.down {
+                1.0
+            } else {
+                0.0
+            },
             32.0,
         );
         let snap_tb = hovered_half.is_some() && prev_vis <= 0.02;
-        let tgt_x = hovered_half.map(|r| r.x).or_else(|| spring_peek(0xca11)).unwrap_or(opt_r.x);
-        let tgt_w = hovered_half.map(|r| r.w).or_else(|| spring_peek(0xca12)).unwrap_or(opt_r.w);
-        let (hx, hvx) = spring_step_px(0xca11, tgt_x, 380.0, 27.0, snap_tb);
-        let (hw, _) = spring_step_px(0xca12, tgt_w, 380.0, 27.0, snap_tb);
+        let tgt_x = hovered_half
+            .map(|r| r.x)
+            .or_else(|| self.kit.anim.spring_peek(0xca11))
+            .unwrap_or(opt_r.x);
+        let tgt_w = hovered_half
+            .map(|r| r.w)
+            .or_else(|| self.kit.anim.spring_peek(0xca12))
+            .unwrap_or(opt_r.w);
+        let (hx, hvx) = self.kit.anim.spring_px(0xca11, tgt_x, 380.0, 27.0, snap_tb);
+        let (hw, _) = self.kit.anim.spring_px(0xca12, tgt_w, 380.0, 27.0, snap_tb);
         if tb_vis > 0.01 {
             let stretch = (hvx.abs() * 0.008).min(8.0);
             let min_x = toolbar_x + 2.0;
@@ -1327,7 +943,12 @@ impl UiState {
             let x1 = (hx + hw - 2.0 + stretch * 0.5).clamp(x0 + 24.0, max_r);
             let pill_draw = Rect::new(x0, 16.0, x1 - x0, 32.0).inflate(-0.8 * tb_prs);
             if p.solid {
-                cv.rounded_ink(pill_draw, 16.0, ink, ((16.0 + 18.0 * tb_prs) * tb_vis) as u8);
+                cv.rounded_ink(
+                    pill_draw,
+                    16.0,
+                    ink,
+                    ((16.0 + 18.0 * tb_prs) * tb_vis) as u8,
+                );
             } else {
                 let motion = (hvx.abs() / 600.0).clamp(0.0, 1.0);
                 cv.push_glass(
@@ -1356,8 +977,8 @@ impl UiState {
                 label,
                 true,
             );
-            if hov && inp.clicked {
-                self.commit_edit();
+            if inp.clicked_in(r) {
+                let _ = self.appearance.commit_hex(&mut self.settings.theme);
                 self.overlay = target;
             }
         }
@@ -1368,8 +989,15 @@ impl UiState {
         for (i, (r, is_close)) in [(min_r, false), (close_r, true)].into_iter().enumerate() {
             cv.register(r);
             let hov = r.contains(inp.mx, inp.my);
-            let ht = anim_step(0xca30 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
-            let pt = anim_step(0xca40 + i as u64, if hov && inp.down { 1.0 } else { 0.0 }, 34.0);
+            let ht = self
+                .kit
+                .anim
+                .step(0xca30 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
+            let pt = self.kit.anim.step(
+                0xca40 + i as u64,
+                if hov && inp.down { 1.0 } else { 0.0 },
+                34.0,
+            );
             if ht > 0.01 {
                 if p.solid {
                     cv.rounded_ink(
@@ -1387,7 +1015,11 @@ impl UiState {
                         r.inflate(-1.1 * pt),
                         12.0,
                         GlassCorner::Squircle,
-                        if is_close { GlassKind::PrimaryBtn } else { GlassKind::Button },
+                        if is_close {
+                            GlassKind::PrimaryBtn
+                        } else {
+                            GlassKind::Button
+                        },
                         2,
                         if is_close { p.err } else { p.raised },
                         if is_close { 0.90 * ht } else { 0.45 * ht },
@@ -1407,7 +1039,7 @@ impl UiState {
             } else {
                 cv.line(cx - 5.5, cy, cx + 5.5, cy, 1.5, stroke_col);
             }
-            if hov && inp.clicked {
+            if inp.clicked_in(r) {
                 act = if is_close {
                     UiAction::Hide
                 } else {
@@ -1428,7 +1060,7 @@ impl UiState {
     }
 }
 
-// ── Shared Vector Marks & Liquid Glass Controls ──
+// ── Shared Vector Marks & Thin Widget Adapters over `liquid_glass_win::ui` ────
 
 pub fn fmt_num(n: u16) -> String {
     let s = n.to_string();
@@ -1475,39 +1107,14 @@ fn draw_nav_icon(cv: &mut Canvas, page: Page, x: f32, y: f32, col: u32) {
             cv.line(x + 2.0, y + 12.0, x + 13.0, y + 12.0, 1.5, col);
         }
         Page::Startup => {
-            // Crisp power / launch glyph
             cv.ring_alpha(Rect::new(x + 2.0, y + 2.5, 12.0, 12.0), 6.0, 1.5, col, 230);
             cv.line(x + 8.0, y + 0.5, x + 8.0, y + 7.5, 1.7, col);
         }
     }
 }
 
-pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
-    let bg = if p.dark {
-        theme::blend(p.panel, p.fg, 0.025)
-    } else {
-        p.panel
-    };
-    let hov_now = r.contains(cv.glass[20], cv.glass[19]);
-    let ht = anim_step(anim_key(0xc001, r), if hov_now { 0.36 } else { 0.0 }, 12.0);
-    cv.rounded(r, 16.0, bg, 255);
-    if p.solid {
-        cv.ring_alpha(r, 16.0, 1.0, p.line, 255);
-    } else {
-        cv.push_glass(
-            r,
-            16.0,
-            GlassCorner::Squircle,
-            GlassKind::Card,
-            1,
-            bg,
-            0.46,
-            ht,
-            0.0,
-            0.0,
-            1.0 + 0.04 * ht,
-        );
-    }
+pub fn draw_card(ui: &mut UiState, cv: &mut Canvas, p: Paint, r: Rect, inp: InputState) {
+    lg_ui::draw_card(&mut ui.kit, cv, p, r, inp);
 }
 
 pub fn draw_pill_badge(cv: &mut Canvas, p: Paint, r: Rect, tint: u32, label: &str) {
@@ -1518,7 +1125,9 @@ pub fn draw_pill_badge(cv: &mut Canvas, p: Paint, r: Rect, tint: u32, label: &st
     cv.text_clip(Font::Semibold, 11.0, r, ink, label, true);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_btn(
+    ui: &mut UiState,
     cv: &mut Canvas,
     p: Paint,
     r: Rect,
@@ -1527,73 +1136,18 @@ pub fn draw_btn(
     danger: bool,
     inp: InputState,
 ) -> bool {
-    cv.register(r);
-    let hover = r.contains(inp.mx, inp.my);
-    let ht = anim_step(anim_key(0xb001, r), if hover { 1.0 } else { 0.0 }, 20.0);
-    let pt = anim_step(anim_key(0xb002, r), if hover && inp.down { 1.0 } else { 0.0 }, 34.0);
-
-    let base_fill = if danger {
-        p.err
+    let style = if danger {
+        ButtonStyle::Danger
     } else if primary {
-        p.accent
+        ButtonStyle::Primary
     } else {
-        p.raised
+        ButtonStyle::Secondary
     };
-    let fill = theme::blend(
-        base_fill,
-        p.fg,
-        (if primary || danger { 0.14 } else { 0.10 }) * ht,
-    );
-    let part = r.inflate(-1.35 * pt + 0.35 * ht * (1.0 - pt));
-    let rad = (part.h * 0.45).min(16.0);
-    if p.solid {
-        if primary || danger {
-            cv.rounded_ink(part, rad, fill, 255);
-        } else {
-            cv.rounded(part, rad, fill, 255);
-            cv.ring_alpha(part, rad, 1.0, p.edge, (140.0 + 85.0 * ht) as u8);
-        }
-    } else {
-        cv.rounded(part, rad, fill, 255);
-        cv.push_glass(
-            part,
-            rad,
-            GlassCorner::Capsule,
-            if primary || danger {
-                GlassKind::PrimaryBtn
-            } else {
-                GlassKind::Button
-            },
-            2,
-            fill,
-            if primary || danger { 0.88 } else { 0.46 },
-            ht,
-            pt,
-            if primary || danger { 1.0 } else { 0.0 },
-            0.90 + 0.12 * ht + 0.22 * pt,
-        );
-    }
-    let col = if primary || danger {
-        theme::ink(fill)
-    } else {
-        theme::legible(p.fg, &[fill])
-    };
-    cv.text_clip(
-        if primary || danger || hover {
-            Font::Semibold
-        } else {
-            Font::Regular
-        },
-        if r.h <= 28.0 { 12.0 } else { 13.0 },
-        part,
-        col,
-        label,
-        true,
-    );
-    hover && inp.clicked
+    lg_ui::draw_btn(&mut ui.kit, cv, p, r, label, style, inp)
 }
 
 pub fn draw_toggle(
+    ui: &mut UiState,
     cv: &mut Canvas,
     p: Paint,
     r: Rect,
@@ -1601,70 +1155,11 @@ pub fn draw_toggle(
     on: bool,
     inp: InputState,
 ) -> bool {
-    cv.register(r);
-    let hover = r.contains(inp.mx, inp.my);
-    let clicked = hover && inp.clicked;
-    let eff_on = if clicked { !on } else { on };
-    let sw_w = 40.0;
-    let sw_h = 22.0;
-    let sw = Rect::new(r.x + r.w - sw_w, r.y + (r.h - sw_h) * 0.5, sw_w, sw_h);
-    let (tt_raw, vel) = spring_step(
-        anim_key(0x7001, r),
-        if eff_on { 1.0 } else { 0.0 },
-        380.0,
-        26.0,
-    );
-    let tt = tt_raw.clamp(0.0, 1.0);
-    let ht = anim_step(anim_key(0x7002, r), if hover { 1.0 } else { 0.0 }, 20.0);
-    let pt = anim_step(anim_key(0x7003, r), if hover && inp.down { 1.0 } else { 0.0 }, 34.0);
-
-    let off_col = theme::blend(p.raised, p.fg, 0.24 + 0.12 * ht);
-    let base = theme::blend(off_col, p.accent, tt);
-    cv.text_clip(
-        Font::Semibold,
-        13.0,
-        Rect::new(r.x, r.y, (r.w - sw_w - 8.0).max(20.0), r.h),
-        if eff_on || hover { p.fg } else { p.muted },
-        label,
-        false,
-    );
-    let sw_draw = sw.inflate(-0.6 * pt);
-    if p.solid {
-        cv.rounded_ink(sw_draw, sw_draw.h * 0.5, base, 255);
-    } else {
-        cv.push_glass(
-            sw_draw,
-            sw_draw.h * 0.5,
-            GlassCorner::Capsule,
-            if tt > 0.5 { GlassKind::PrimaryBtn } else { GlassKind::Toggle },
-            2,
-            base,
-            0.52 + 0.34 * tt,
-            ht,
-            pt,
-            tt,
-            0.78 + 0.18 * pt,
-        );
-    }
-    let speed = vel.abs();
-    let motion = (speed / 7.5).clamp(0.0, 1.0);
-    let travel = sw_w - sw_h;
-    let kx = sw.x + sw_h * 0.5 + travel * tt_raw;
-    let ky = sw.y + sw_h * 0.5;
-    let stretch = (speed * 1.15).min(8.5) + 3.2 * pt;
-    let kw = 16.8 + stretch;
-    let kh = 16.8 + 1.2 * motion + 1.0 * pt;
-    let knob = Rect::new(
-        (kx - kw * 0.5).clamp(sw.x + 2.2, sw.x + sw.w - kw - 2.2),
-        ky - kh * 0.5,
-        kw,
-        kh,
-    );
-    cv.rounded_ink(knob, kh * 0.5, 0xff_ffff, 255);
-    clicked
+    lg_ui::draw_toggle(&mut ui.kit, cv, p, r, label, on, inp)
 }
 
 pub fn draw_segment(
+    ui: &mut UiState,
     cv: &mut Canvas,
     p: Paint,
     r: Rect,
@@ -1672,132 +1167,7 @@ pub fn draw_segment(
     current: usize,
     inp: InputState,
 ) -> Option<usize> {
-    let count = labels.len().max(1);
-    let pad = 3.0;
-    let cell_w = (r.w - pad * 2.0) / count as f32;
-
-    let mut picked = None;
-    for i in 0..count {
-        let item = Rect::new(r.x + pad + cell_w * i as f32, r.y + pad, cell_w, r.h - pad * 2.0);
-        cv.register(item);
-        if item.contains(inp.mx, inp.my) && inp.clicked {
-            picked = Some(i);
-        }
-    }
-    let eff_current = picked.unwrap_or(current);
-    let has_active = eff_current < count;
-
-    let track = theme::blend(p.raised, p.panel, if p.dark { 0.45 } else { 0.35 });
-    let tr_ht = anim_step(
-        anim_key(0x5e01, r),
-        if r.contains(inp.mx, inp.my) { 0.55 } else { 0.0 },
-        16.0,
-    );
-    cv.rounded(r, 10.0, track, 255);
-    if !p.solid {
-        cv.push_glass(
-            r,
-            10.0,
-            GlassCorner::Squircle,
-            GlassKind::Segment,
-            2,
-            track,
-            0.40,
-            tr_ht,
-            0.0,
-            0.0,
-            0.85,
-        );
-    }
-
-    let slide_key = anim_key(0x5e02, r);
-    let vis_key = anim_key(0x5e04, r);
-    let prev_vis = anim_peek(vis_key).unwrap_or(if has_active { 1.0 } else { 0.0 });
-    let pill_vis = anim_step(vis_key, if has_active { 1.0 } else { 0.0 }, 24.0);
-    let target_idx = if has_active {
-        eff_current as f32
-    } else {
-        spring_peek(slide_key).unwrap_or(0.0)
-    };
-    let (slide_idx, vel) = spring_step_snap(
-        slide_key,
-        target_idx,
-        330.0,
-        24.5,
-        has_active && prev_vis <= 0.02,
-    );
-
-    let active_fill = if p.dark {
-        theme::blend(p.raised, p.fg, 0.16)
-    } else {
-        0xff_ffff
-    };
-
-    if pill_vis > 0.01 {
-        let speed = vel.abs();
-        let motion = (speed / 9.0).clamp(0.0, 1.0);
-        let stretch_x = (speed * 2.2).min(cell_w * 0.34);
-        let swell_y = motion * 2.2;
-        let raw_x = r.x + pad + cell_w * slide_idx - stretch_x * 0.5;
-        let raw_w = cell_w + stretch_x;
-        let min_x = r.x + 1.0;
-        let max_right = r.x + r.w - 1.0;
-        let x0 = raw_x.clamp(min_x, (max_right - 12.0).max(min_x));
-        let x1 = (raw_x + raw_w).clamp(x0 + 12.0, max_right);
-        let active_pill = Rect::new(x0, r.y + pad - swell_y * 0.5, x1 - x0, r.h - pad * 2.0 + swell_y);
-        let ap_hov = active_pill.contains(inp.mx, inp.my);
-        let ap_pt = anim_step(anim_key(0x5e03, r), if ap_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
-        let ap_draw = active_pill.inflate(-0.8 * ap_pt);
-        if p.solid {
-            cv.rounded_ink(ap_draw, 7.5, active_fill, (255.0 * pill_vis) as u8);
-        } else {
-            cv.push_glass(
-                ap_draw,
-                7.5,
-                GlassCorner::Squircle,
-                GlassKind::ActiveBlob,
-                2,
-                theme::blend(active_fill, p.accent, if p.dark { 0.22 } else { 0.12 }),
-                (0.62 - 0.18 * motion) * pill_vis,
-                (if ap_hov { 0.85_f32 } else { 0.25_f32 }).max(0.95 * motion) * pill_vis,
-                ap_pt,
-                pill_vis,
-                0.86 + 0.52 * motion + 0.18 * ap_pt,
-            );
-        }
-        cv.rounded_ink(
-            Rect::new(
-                ap_draw.x + ap_draw.w * 0.34,
-                ap_draw.y + ap_draw.h - 2.4,
-                ap_draw.w * 0.32,
-                1.8,
-            ),
-            0.9,
-            theme::legible(p.accent, &[active_fill]),
-            (255.0 * pill_vis) as u8,
-        );
-    }
-
-    for (i, &lbl) in labels.iter().enumerate() {
-        let item = Rect::new(r.x + pad + cell_w * i as f32, r.y + pad, cell_w, r.h - pad * 2.0);
-        let prox = if has_active {
-            (1.0 - (i as f32 - slide_idx).abs()).clamp(0.0, 1.0) * pill_vis
-        } else {
-            0.0
-        };
-        let col_idle = theme::legible(p.fg, &[track]);
-        let col_act = theme::legible(p.fg, &[active_fill]);
-        let col = theme::blend(col_idle, col_act, prox);
-        cv.text_clip(
-            if prox > 0.5 { Font::Semibold } else { Font::Regular },
-            if r.h <= 28.0 { 11.5 } else { 12.5 },
-            item,
-            col,
-            lbl,
-            true,
-        );
-    }
-    picked
+    lg_ui::draw_segment(&mut ui.kit, cv, p, r, labels, current, inp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1814,47 +1184,19 @@ pub fn draw_slider(
     max: f32,
     inp: InputState,
 ) -> bool {
-    cv.register(r);
-    let hov = r.contains(inp.mx, inp.my);
-    let active = ui.drag_slider == Some(id);
-    let ht = anim_step(anim_key(0x5101, r), if hov || active { 1.0 } else { 0.0 }, 22.0);
-    let pt = anim_step(anim_key(0x5102, r), if active { 1.0 } else { 0.0 }, 32.0);
-    let track_y = r.y + r.h - 10.0;
-    let track = Rect::new(r.x, track_y, r.w, 6.0);
-    cv.text(Font::Semibold, 12.5, r.x, r.y + 1.0, p.fg, label);
-    if !value_text.is_empty() {
-        cv.text_right(
-            Font::Mono,
-            12.0,
-            r.x + r.w,
-            r.y + 1.5,
-            theme::legible(p.accent, &[p.panel]),
-            value_text,
-        );
-    }
-    let t = ((*value - min) / (max - min).max(1e-5)).clamp(0.0, 1.0);
-    let bg_track = theme::blend(p.panel, p.fg, if p.dark { 0.16 } else { 0.14 });
-    cv.rounded_ink(track, 3.0, bg_track, 255);
-    let fill_w = (track.w * t).max(6.0);
-    cv.rounded_ink(Rect::new(track.x, track.y, fill_w, track.h), 3.0, p.accent, 255);
-    let kx = track.x + track.w * t;
-    let ky = track.y + track.h * 0.5;
-    let kr = 6.2 + 1.3 * ht + 1.3 * pt;
-    cv.dot(kx, ky, kr, 0xff_ffff);
-    cv.ring(Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0), kr, 1.4 + 0.4 * pt, p.accent);
-
-    if inp.pressed && hov {
-        ui.drag_slider = Some(id);
-    }
-    if inp.down && ui.drag_slider == Some(id) {
-        let frac = ((inp.mx - track.x) / track.w.max(1.0)).clamp(0.0, 1.0);
-        let next = min + (max - min) * frac;
-        if (next - *value).abs() > 1e-4 {
-            *value = next;
-            return true;
-        }
-    }
-    false
+    lg_ui::draw_slider(
+        &mut ui.kit,
+        cv,
+        p,
+        stable_id(0x5100, id),
+        r,
+        label,
+        value_text,
+        value,
+        min,
+        max,
+        inp,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,90 +1211,237 @@ pub fn draw_scrollbar(
     total_items: usize,
     inp: InputState,
 ) {
-    if total_items <= visible_items || track.h < 20.0 {
-        *scroll = 0.0;
-        return;
-    }
-    let max_scroll = (total_items - visible_items) as f32;
-    *scroll = scroll.clamp(0.0, max_scroll);
-    let thumb_h = ((visible_items as f32 / total_items as f32) * track.h).clamp(28.0, track.h);
-    let travel = (track.h - thumb_h).max(1.0);
-    let thumb_y = track.y + (*scroll / max_scroll) * travel;
-    let hit_track = Rect::new(track.x - 10.0, track.y - 4.0, 20.0, track.h + 8.0);
-    let hit_thumb = Rect::new(track.x - 10.0, thumb_y - 4.0, 20.0, thumb_h + 8.0);
-    cv.register(hit_track);
-
-    let dragging = ui.scroll_drag.is_some_and(|(sid, _, _)| sid == id);
-    if inp.pressed && hit_track.contains(inp.mx, inp.my) {
-        if hit_thumb.contains(inp.mx, inp.my) {
-            ui.scroll_drag = Some((id, inp.my, *scroll));
-        } else {
-            let frac = ((inp.my - track.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
-            *scroll = frac * max_scroll;
-            ui.scroll_drag = Some((id, inp.my, *scroll));
-        }
-    }
-    if let Some((sid, start_y, start_scroll)) = ui.scroll_drag
-        && sid == id
-        && inp.down
-    {
-        let dy = inp.my - start_y;
-        *scroll = (start_scroll + (dy / travel) * max_scroll).clamp(0.0, max_scroll);
-    }
-    let thumb_y = track.y + (*scroll / max_scroll) * travel;
-    let w = if dragging { 6.5 } else { 4.8 };
-    let thumb_r = Rect::new(track.x + track.w - w, thumb_y, w, thumb_h);
-    let col = if dragging { p.accent } else { p.muted };
-    cv.rounded_ink(thumb_r, w * 0.5, col, if dragging { 230 } else { 155 });
+    lg_ui::draw_scrollbar(
+        &mut ui.kit,
+        cv,
+        p,
+        stable_id(0x5c00, id),
+        track,
+        scroll,
+        visible_items,
+        total_items,
+        inp,
+    );
 }
 
-pub fn draw_hex_input(
-    ui: &mut UiState,
-    cv: &mut Canvas,
-    p: Paint,
-    r: Rect,
-    current: &str,
-    inp: InputState,
-) {
-    cv.register(r);
-    let hov = r.contains(inp.mx, inp.my);
-    if hov {
-        ui.hover_input_this_frame = true;
-    }
-    if inp.pressed && hov {
-        ui.input_hit_this_frame = true;
-        if ui.active_edit.as_ref().is_none_or(|e| e.field != EditField::CustomHex) {
-            ui.begin_edit(EditField::CustomHex, current.to_owned(), inp.now);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{AudioDeviceInfo, AudioSnapshot};
+    use crate::native::{LOGICAL_H, LOGICAL_W};
+    use crate::runtime::LogEntry;
+    use crate::sensor::{FactoryCalibration, OpenVrActivity, SensorSnapshot};
+
+    fn demo_snapshot() -> AppSnapshot {
+        AppSnapshot {
+            sensor: SensorSnapshot {
+                hid_connected: true,
+                hid_streaming: true,
+                hid_worn: Some(true),
+                raw_prox: 8180,
+                avg_prox: 8190,
+                eff_thresh: 1500,
+                eff_hyst: 100,
+                hid_rate_hz: 20.0,
+                hid_samples: 420,
+                fan_duty: 58,
+                mainboard_c: Some(41.2),
+                disp_left_c: Some(38.5),
+                disp_right_c: Some(38.7),
+                fw_state: 0x01,
+                openvr_connected: true,
+                openvr_activity: OpenVrActivity::UserInteraction,
+                openvr_worn: Some(true),
+                effective_worn: Some(true),
+                active_source: "Direct HID",
+                hmd_model: "Bigscreen Beyond".into(),
+                hmd_serial: "BSB-042819".into(),
+                factory_cal: FactoryCalibration {
+                    loaded_from_disk: true,
+                    serial: "BSB-042819".into(),
+                    cal: 1200,
+                    thresh: 1500,
+                    hyst: 100,
+                    trim: 0,
+                    prox_offset: 0,
+                },
+                history: vec![
+                    1450, 1460, 1445, 1470, 1490, 4200, 7800, 8150, 8190, 8130, 8240, 8180,
+                ],
+            },
+            audio: AudioSnapshot {
+                outputs: vec![
+                    AudioDeviceInfo {
+                        id: "out-beyond".into(),
+                        name: "Speakers (Beyond Audio Strap)".into(),
+                        disabled: false,
+                        is_default_console: true,
+                        is_default_comms: true,
+                        muted: false,
+                        volume: 0.78,
+                        peak: 0.42,
+                        is_beyond: true,
+                    },
+                    AudioDeviceInfo {
+                        id: "out-desk".into(),
+                        name: "Speakers (Realtek USB Audio)".into(),
+                        disabled: false,
+                        is_default_console: false,
+                        is_default_comms: false,
+                        muted: false,
+                        volume: 0.65,
+                        peak: 0.0,
+                        is_beyond: false,
+                    },
+                ],
+                inputs: vec![AudioDeviceInfo {
+                    id: "in-beyond".into(),
+                    name: "Microphone (Beyond Audio)".into(),
+                    disabled: false,
+                    is_default_console: true,
+                    is_default_comms: true,
+                    muted: false,
+                    volume: 0.85,
+                    peak: 0.18,
+                    is_beyond: true,
+                }],
+                resolved_output_id: Some("out-beyond".into()),
+                resolved_output_name: "Speakers (Beyond Audio Strap)".into(),
+                resolved_input_id: Some("in-beyond".into()),
+                resolved_input_name: "Microphone (Beyond Audio)".into(),
+                output_gated: false,
+                input_gated: false,
+                last_error: None,
+            },
+            desired_active: Some(true),
+            pending: None,
+            override_mode: OverrideMode::Auto,
+            logs: vec![
+                LogEntry {
+                    ts: 1_796_619_958,
+                    level: 1,
+                    message: "Loaded Beyond factory calibration (thresh=1500, hyst=100)".into(),
+                },
+                LogEntry {
+                    ts: 1_796_619_995,
+                    level: 1,
+                    message: "Headset worn (Direct HID) -> Unmuted Speakers (Beyond Audio Strap)"
+                        .into(),
+                },
+            ],
+            updated_ts: 1_796_620_000,
         }
     }
-    let active = ui.active_edit.as_ref().is_some_and(|e| e.field == EditField::CustomHex);
-    let fill = theme::blend(p.panel, p.bg, if p.dark { 0.35 } else { 0.15 });
-    cv.rounded_ink(r, 8.0, fill, 240);
-    cv.ring_alpha(
-        r,
-        8.0,
-        if active { 1.6 } else { 1.0 },
-        if active { p.accent } else { p.line },
-        230,
-    );
-    let display = if let Some(ed) = &ui.active_edit
-        && ed.field == EditField::CustomHex
-    {
-        ed.text.as_str()
-    } else {
-        current
-    };
-    cv.text_clip(
-        Font::Mono,
-        12.5,
-        Rect::new(r.x + 10.0, r.y, r.w - 20.0, r.h),
-        p.fg,
-        display,
-        false,
-    );
-    if active && ui.caret_blink_visible {
-        let tw = cv.measure(Font::Mono, 12.5, display);
-        let cx = (r.x + 10.0 + tw).min(r.x + r.w - 8.0);
-        cv.line(cx, r.y + 6.0, cx, r.y + r.h - 6.0, 1.4, p.accent);
+
+    #[test]
+    fn gpu_audit_renders_all_pages_and_idle_zero_fps() {
+        use liquid_glass_win::{AuditRunner, render_popup_preview_png};
+
+        let out_dir = std::env::var_os("BEYOND_AUDIO_GPU_AUDIT_DIR").map(std::path::PathBuf::from);
+        if let Some(dir) = out_dir.as_deref() {
+            std::fs::create_dir_all(dir).expect("create audit dir");
+        }
+
+        let mut runner = AuditRunner::new("Nyades.BeyondAudio.Audit", LOGICAL_W, LOGICAL_H)
+            .expect("AuditRunner::new");
+        let (wpx, hpx) = runner.size();
+        let scale = runner.scale();
+        let mut cv = Canvas::new().expect("Canvas::new");
+        let snap = demo_snapshot();
+        let mut ui = UiState::new(Settings::default(), 0);
+        ui.win_startup = Startup::Enabled(true);
+        ui.steamvr_startup = Startup::Enabled(true);
+        let mut t = Instant::now();
+
+        let make_inp = |mx: f32, my: f32, now: Instant| InputState {
+            mx,
+            my,
+            press_x: mx,
+            press_y: my,
+            pressed: false,
+            down: false,
+            clicked: false,
+            right_clicked: false,
+            wheel: 0.0,
+            ctrl: false,
+            shift: false,
+            now,
+        };
+
+        let mut capture =
+            |name: &str, ui: &mut UiState, preset: u8, solid: bool, page: Page, ov: Overlay| {
+                ui.settings.theme.apply_preset(preset);
+                ui.settings.theme.reduce_transparency = solid;
+                ui.settings.theme.reduce_motion = false;
+                ui.page = page;
+                ui.lens_y = page.nav_y();
+                ui.lens_vel = 0.0;
+                ui.overlay = ov;
+                ui.appearance.reset_transient();
+                ui.options_modal.reset();
+                let [bg, _, _, _] = ui.settings.theme.palette();
+                cv.window_active = true;
+                cv.live_desktop = false;
+                cv.set_viewport(wpx as u32, hpx as u32, scale);
+                for _ in 0..2 {
+                    t += Duration::from_millis(16);
+                    let _ = ui.draw(&mut cv, &snap, make_inp(-999.0, -999.0, t), !solid);
+                }
+                let rep = runner.capture(&cv, bg).expect("GPU capture");
+                assert!(rep.premultiplied_valid, "{name}: invalid premultiplied BGRA");
+                if let Some(dir) = out_dir.as_deref() {
+                    rep.save_png(&dir.join(format!("{name}.png")), bg)
+                        .expect("save PNG");
+                }
+            };
+
+        capture("overview-dark", &mut ui, 0, false, Page::Overview, Overlay::None);
+        capture("audio-dark", &mut ui, 0, false, Page::Audio, Overlay::None);
+        capture("sensor-dark", &mut ui, 0, false, Page::Sensor, Overlay::None);
+        capture("startup-dark", &mut ui, 0, false, Page::Startup, Overlay::None);
+        capture("overview-light", &mut ui, 1, false, Page::Overview, Overlay::None);
+        capture("appearance-modal", &mut ui, 0, false, Page::Overview, Overlay::Appearance);
+        capture("reduce-transparency", &mut ui, 0, true, Page::Overview, Overlay::None);
+
+        // Verify settled idle 0-FPS behavior across 500 frames
+        ui.settings.theme.apply_preset(0);
+        ui.settings.theme.reduce_transparency = false;
+        ui.settings.theme.reduce_motion = false;
+        ui.page = Page::Overview;
+        ui.lens_y = Page::Overview.nav_y();
+        ui.lens_vel = 0.0;
+        ui.overlay = Overlay::None;
+        for _ in 0..60 {
+            t += Duration::from_millis(16);
+            let _ = ui.draw(&mut cv, &snap, make_inp(-999.0, -999.0, t), true);
+            if !ui.wants_animation() {
+                break;
+            }
+        }
+        let mut idle_frames = 0usize;
+        for _ in 0..500 {
+            t += Duration::from_millis(16);
+            let _ = ui.draw(&mut cv, &snap, make_inp(-999.0, -999.0, t), true);
+            if ui.wants_animation() {
+                idle_frames += 1;
+            }
+        }
+        assert_eq!(idle_frames, 0, "Expected 0/500 idle animation frames");
+
+        if let Some(dir) = out_dir.as_deref() {
+            let pop_spec = crate::popup::build_spec(
+                crate::theme::Theme::default(),
+                OverrideMode::Auto,
+                "Worn · 8,190",
+                true,
+            );
+            render_popup_preview_png(
+                &dir.join("tray-popup.png"),
+                &pop_spec,
+                scale,
+                Some(crate::popup::Action::Open as i32),
+            )
+            .expect("render tray popup PNG");
+        }
     }
 }

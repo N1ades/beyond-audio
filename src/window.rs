@@ -4,10 +4,10 @@
 
 use crate::canvas::Canvas;
 use crate::config::Settings;
-use crate::native::{LOGICAL_H, LOGICAL_W, Surface};
+use crate::native::{InputState, Key, LOGICAL_H, LOGICAL_W, Surface};
 use crate::runtime::AppSnapshot;
 use crate::startup;
-use crate::ui::{HEADER_H, Startup, UiAction, UiState};
+use crate::ui::{HEADER_H, Overlay, Page, RAIL_W, Startup, UiAction, UiState};
 use crate::ui_pipe::WindowClient;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -18,10 +18,10 @@ pub fn run(
 ) -> io::Result<()> {
     let offset_secs = startup::local_utc_offset_secs();
     let mut surface = Surface::new(settings.ui_scale).map_err(io::Error::other)?;
-    surface.apply_frame_chrome(settings.theme);
+    surface.apply_frame_chrome(&settings.theme);
 
     let mut canvas = Canvas::new().map_err(io::Error::other)?;
-    let mut ui = UiState::new(settings.clone(), offset_secs);
+    let mut ui = UiState::new(settings, offset_secs);
     ui.win_startup = match startup::status() {
         Ok(b) => Startup::Enabled(b),
         Err(_) => Startup::Unavailable,
@@ -45,61 +45,92 @@ pub fn run(
     let mut settings_save_due: Option<Instant> = None;
     let mut next_poll = Instant::now() + Duration::from_millis(200);
     let mut last_mouse = (-999.0f32, -999.0f32);
+    let mut was_inside_window = false;
+    let mut last_hover_sig = 0u64;
     let mut was_focused = surface.focused();
-    let mut dirty = true;
 
     loop {
         let now = Instant::now();
-        let Some((inp, keys, chars)) = surface.poll(ui.active_edit.is_some()) else {
+        let Some(frame) = surface.poll(ui.is_editing_text()) else {
             break;
         };
+        let mut inp = frame.input;
+        ui.ime_preedit = frame.ime_preedit;
+        if frame.blurred {
+            ui.on_window_blur();
+            surface.dirty = true;
+        }
+        if frame.dpi_changed {
+            surface.dirty = true;
+        }
+
         let (wpx, hpx) = surface.size();
         let scale = (wpx as f32 / LOGICAL_W).clamp(0.5, 4.0);
 
         let focused = surface.focused();
         if focused != was_focused {
             was_focused = focused;
-            dirty = true;
+            surface.dirty = true;
         }
         if surface.minimized() {
+            surface.poll_desktop_dirty(false);
             surface.wait(Duration::from_millis(80));
             continue;
         }
 
-        if inp.ctrl && inp.wheel.abs() > 0.01 && ui.step_scale(if inp.wheel > 0.0 { 1 } else { -1 }, now) {
-            dirty = true;
+        if inp.ctrl
+            && inp.wheel.abs() > 0.01
+            && !ui.is_editing_text()
+            && ui.step_scale(if inp.wheel > 0.0 { 1 } else { -1 }, now)
+        {
+            surface.dirty = true;
+            inp.wheel = 0.0;
         }
 
-        let clip = if keys.contains(&crate::native::Key::Paste) {
-            arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok())
+        let clip = if frame.keys.contains(&Key::Paste) {
+            arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut c| c.get_text().ok())
         } else {
             None
         };
         let mut action = UiAction::None;
-        for key in keys {
+        for key in frame.keys {
             let a = ui.on_key(key, clip.as_deref(), now);
             if a != UiAction::None {
                 action = a;
             }
-            dirty = true;
+            surface.dirty = true;
         }
-        for ch in chars {
+        for ch in frame.chars {
             ui.on_char(ch, now);
-            dirty = true;
+            surface.dirty = true;
         }
 
         if ui.tick(now) {
-            dirty = true;
+            surface.dirty = true;
         }
 
-        if (inp.mx - last_mouse.0).abs() > 0.25
-            || (inp.my - last_mouse.1).abs() > 0.25
-            || inp.pressed
-            || inp.clicked
-            || inp.wheel.abs() > 0.01
-        {
+        let inside_window =
+            inp.mx >= 0.0 && inp.mx <= LOGICAL_W && inp.my >= 0.0 && inp.my <= LOGICAL_H;
+        let mouse_moved =
+            (inp.mx - last_mouse.0).abs() > 0.4 || (inp.my - last_mouse.1).abs() > 0.4;
+        let mut pointer_only = false;
+        if focused && mouse_moved && (inside_window || was_inside_window || inp.down) {
             last_mouse = (inp.mx, inp.my);
-            dirty = true;
+            if inp.down || inside_window != was_inside_window {
+                surface.dirty = true;
+            } else {
+                let sig = canvas.hover_signature(inp.mx, inp.my, RAIL_W, HEADER_H);
+                if sig != last_hover_sig {
+                    surface.dirty = true;
+                } else if !surface.dirty && !ui.wants_animation() {
+                    pointer_only = true;
+                }
+            }
+        }
+        if inp.pressed || inp.clicked || inp.right_clicked || inp.wheel.abs() > 0.01 {
+            surface.dirty = true;
         }
 
         // Poll daemon for live sensor / audio updates (~5 Hz)
@@ -112,19 +143,16 @@ pub fn run(
                 snapshot = snap;
                 if let Some(c) = cfg_opt
                     && settings_save_due.is_none()
-                    && ui.drag_slider.is_none()
-                    && ui.active_edit.is_none()
-                {
-                    // Sync external overrides / calibration edits from tray popup or runtime
-                    if c.override_mode != ui.settings.override_mode
+                    && !ui.is_dragging()
+                    && !ui.is_editing_text()
+                    && (c.override_mode != ui.settings.override_mode
                         || c.threshold_mode != ui.settings.threshold_mode
-                        || c.custom_threshold != ui.settings.custom_threshold
-                    {
-                        ui.settings.override_mode = c.override_mode;
-                        ui.settings.threshold_mode = c.threshold_mode;
-                        ui.settings.custom_threshold = c.custom_threshold;
-                        applied_settings = ui.settings.clone();
-                    }
+                        || c.custom_threshold != ui.settings.custom_threshold)
+                {
+                    ui.settings.override_mode = c.override_mode;
+                    ui.settings.threshold_mode = c.threshold_mode;
+                    ui.settings.custom_threshold = c.custom_threshold;
+                    applied_settings = ui.settings.clone();
                 }
                 if startup_changed {
                     ui.win_startup = match startup::status() {
@@ -132,27 +160,37 @@ pub fn run(
                         Err(_) => Startup::Unavailable,
                     };
                 }
-                dirty = true;
+                surface.dirty = true;
             }
+        }
+
+        if ui.wants_animation() {
+            surface.dirty = true;
         }
 
         let want_live = ui.settings.theme.live_desktop_refraction
             && !ui.settings.theme.reduce_transparency
-            && !canvas.accessibility.solid
-            && !canvas.accessibility.high_contrast;
-        let backdrop_dirty = surface.poll_desktop_dirty(want_live);
+            && !surface.constraints.solid
+            && !surface.constraints.high_contrast
+            && ui.settings.theme.background_opacity < 100;
+        let mut backdrop_dirty = false;
+        if !surface.dirty && surface.poll_desktop_dirty(want_live) {
+            backdrop_dirty = true;
+        }
 
-        if dirty || ui.wants_animation() {
-            dirty = false;
-            canvas.accessibility = crate::native::read_accessibility();
+        if surface.dirty {
+            surface.dirty = false;
+            canvas.accessibility = surface.constraints;
             canvas.window_active = focused;
             canvas.live_desktop = surface.live_desktop_ready(want_live);
             canvas.set_viewport(wpx as u32, hpx as u32, scale);
 
-            let draw_act = ui.draw(&mut canvas, &snapshot, inp, true);
+            let draw_act = ui.draw(&mut canvas, &snapshot, inp, surface.layered);
             if draw_act != UiAction::None && action == UiAction::None {
                 action = draw_act;
             }
+            was_inside_window = inside_window;
+            last_hover_sig = canvas.hover_signature(inp.mx, inp.my, RAIL_W, HEADER_H);
 
             surface.set_drag_region(
                 scale,
@@ -165,12 +203,14 @@ pub fn run(
             let _ = surface.present(&canvas, ui.settings.theme.resolved_colors()[0], want_live);
         } else if backdrop_dirty {
             let _ = surface.present_backdrop_only();
+        } else if pointer_only {
+            let _ = surface.present_pointer_only(inp.mx, inp.my);
         }
 
         // Apply live settings edits (debounced writes to daemon + immediate window chrome sync)
         if ui.settings != applied_settings {
             if ui.settings.theme != applied_settings.theme {
-                surface.apply_frame_chrome(ui.settings.theme);
+                surface.apply_frame_chrome(&ui.settings.theme);
             }
             if ui.settings.ui_scale != applied_settings.ui_scale {
                 surface.resize_for_scale(ui.settings.ui_scale);
@@ -180,11 +220,11 @@ pub fn run(
             }
             applied_settings = ui.settings.clone();
             settings_save_due = Some(now + Duration::from_millis(120));
-            dirty = true;
+            surface.dirty = true;
         }
         if let Some(due) = settings_save_due
             && now >= due
-            && ui.drag_slider.is_none()
+            && !ui.is_dragging()
         {
             settings_save_due = None;
             let _ = bridge.save_settings(&ui.settings);
@@ -204,7 +244,11 @@ pub fn run(
             }
             UiAction::ToggleWindowsStartup => {
                 let cur = matches!(ui.win_startup, Startup::Enabled(true));
-                let res = if cur { startup::unregister() } else { startup::register() };
+                let res = if cur {
+                    startup::unregister()
+                } else {
+                    startup::register()
+                };
                 match res {
                     Ok(()) => {
                         ui.win_startup = Startup::Enabled(!cur);
@@ -219,7 +263,7 @@ pub fn run(
                     }
                     Err(e) => ui.set_notice(format!("Startup failed: {e}"), now),
                 }
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::ToggleSteamVrStartup => {
                 let cur = matches!(ui.steamvr_startup, Startup::Enabled(true));
@@ -237,50 +281,53 @@ pub fn run(
                     }
                     Err(e) => ui.set_notice(format!("SteamVR startup failed: {e}"), now),
                 }
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::CalibrateOffHead => {
                 let _ = bridge.calibrate_off_head();
                 ui.set_notice("Calibrated off-head proximity baseline", now);
                 next_poll = now;
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::ResetFactoryThreshold => {
                 let _ = bridge.reset_factory_threshold();
                 ui.set_notice("Reset threshold to factory calibration", now);
                 next_poll = now;
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::RestoreAudioNow => {
                 let _ = bridge.restore_audio_now();
                 ui.set_notice("Restored headset audio endpoints", now);
                 next_poll = now;
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::RefreshAudio => {
                 let _ = bridge.refresh_now();
                 ui.set_notice("Refreshed Windows audio endpoints", now);
                 next_poll = now;
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::ClearLogs => {
                 let _ = bridge.clear_logs();
                 next_poll = now;
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::CopyDiagnostics => {
                 let txt = snapshot.diagnostics_text(ui.offset_secs);
-                if arboard::Clipboard::new().and_then(|mut c| c.set_text(txt)).is_ok() {
+                if arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(txt))
+                    .is_ok()
+                {
                     ui.set_notice("Copied diagnostics to clipboard", now);
                 }
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::CopyScreenshot => {
                 match surface.copy_screenshot_to_clipboard() {
                     Ok(()) => ui.set_notice("Copied window screenshot to clipboard", now),
                     Err(e) => ui.set_notice(format!("Screenshot failed: {e}"), now),
                 }
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::OpenSettingsFolder => {
                 if let Ok(dir) = crate::config::data_dir() {
@@ -288,14 +335,17 @@ pub fn run(
                     let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                     ui.set_notice("Opened settings folder", now);
                 }
-                dirty = true;
+                surface.dirty = true;
             }
             UiAction::CopyExePath => {
                 let exe = startup::current_exe_display();
-                if arboard::Clipboard::new().and_then(|mut c| c.set_text(exe)).is_ok() {
+                if arboard::Clipboard::new()
+                    .and_then(|mut c| c.set_text(exe))
+                    .is_ok()
+                {
                     ui.set_notice("Copied executable path to clipboard", now);
                 }
-                dirty = true;
+                surface.dirty = true;
             }
         }
 
@@ -312,16 +362,16 @@ pub fn run(
     if settings_save_due.is_some() {
         let _ = bridge.save_settings(&ui.settings);
     }
-    let _ = LOGICAL_H;
     Ok(())
 }
 
-/// Offline preview renderer for automated multi-theme / modal visual verification.
+/// GPU-accelerated preview renderer for automated multi-theme / modal visual verification.
 pub fn render_previews(dir: &std::path::Path) -> Result<(), String> {
+    use liquid_glass_win::{AuditRunner, render_popup_preview_png};
+
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut cfg = Settings::default();
     let mut sensor = crate::sensor::SensorEngine::new(&cfg);
-    // Give HID worker ~1.2s to capture real live packets if headset is connected
     std::thread::sleep(Duration::from_millis(1200));
     let mut audio = crate::audio::AudioController::new();
     let sn = sensor.poll(&cfg, Instant::now());
@@ -356,59 +406,78 @@ pub fn render_previews(dir: &std::path::Path) -> Result<(), String> {
         }
     }
 
-    let mut cv = Canvas::new()?;
+    let mut runner = AuditRunner::new("Nyades.BeyondAudio.Preview", LOGICAL_W, LOGICAL_H)
+        .map_err(|e| e.to_string())?;
+    let (wpx, hpx) = runner.size();
+    let scale = runner.scale();
+    let mut cv = Canvas::new().map_err(|e| e.to_string())?;
     let now = Instant::now();
-    let inp = crate::native::InputState {
+    let inp = InputState {
         mx: -999.0,
         my: -999.0,
+        press_x: -999.0,
+        press_y: -999.0,
         pressed: false,
         down: false,
         clicked: false,
+        right_clicked: false,
         wheel: 0.0,
         ctrl: false,
+        shift: false,
         now,
     };
 
-    let render_one = |cv: &mut Canvas, settings: Settings, page: crate::ui::Page, overlay: crate::ui::Overlay, file: &str| -> Result<(), String> {
-        let mut ui = UiState::new(settings, startup::local_utc_offset_secs());
-        ui.page = page;
-        ui.lens_y = page.nav_y();
-        ui.overlay = overlay;
-        ui.win_startup = Startup::Enabled(true);
-        ui.steamvr_startup = Startup::Enabled(false);
-        cv.window_active = true;
-        cv.live_desktop = false;
-        cv.set_viewport(LOGICAL_W as u32, LOGICAL_H as u32, 1.0);
-        // Settle springs in 2 passes with Reduce Motion temporarily off/settled
-        ui.draw(cv, &snap, inp, true);
-        ui.draw(cv, &snap, inp, true);
-        let bg = ui.settings.theme.resolved_colors()[0];
-        cv.save_png(&dir.join(file), bg)
-    };
+    let mut render_one =
+        |settings: Settings, page: Page, overlay: Overlay, file: &str| -> Result<(), String> {
+            let solid = settings.theme.reduce_transparency;
+            let mut ui = UiState::new(settings, startup::local_utc_offset_secs());
+            ui.page = page;
+            ui.lens_y = page.nav_y();
+            ui.overlay = overlay;
+            ui.win_startup = Startup::Enabled(true);
+            ui.steamvr_startup = Startup::Enabled(false);
+            cv.window_active = true;
+            cv.live_desktop = false;
+            cv.set_viewport(wpx as u32, hpx as u32, scale);
+            ui.draw(&mut cv, &snap, inp, !solid);
+            ui.draw(&mut cv, &snap, inp, !solid);
+            let bg = ui.settings.theme.resolved_colors()[0];
+            let rep = runner.capture(&cv, bg).map_err(|e| e.to_string())?;
+            rep.save_png(&dir.join(file), bg).map_err(|e| e.to_string())
+        };
 
-    // 1. Dark Overview
     cfg.theme = crate::theme::Theme::default();
-    render_one(&mut cv, cfg.clone(), crate::ui::Page::Overview, crate::ui::Overlay::None, "preview-dark-overview.png")?;
-    // 2. Dark Audio Routing
-    render_one(&mut cv, cfg.clone(), crate::ui::Page::Audio, crate::ui::Overlay::None, "preview-dark-audio.png")?;
-    // 3. Dark Proximity Sensor
-    render_one(&mut cv, cfg.clone(), crate::ui::Page::Sensor, crate::ui::Overlay::None, "preview-dark-sensor.png")?;
-    // 3b. Dark Startup & App
-    render_one(&mut cv, cfg.clone(), crate::ui::Page::Startup, crate::ui::Overlay::None, "preview-dark-startup.png")?;
-    // 4. Appearance Modal over Dark
-    render_one(&mut cv, cfg.clone(), crate::ui::Page::Overview, crate::ui::Overlay::Appearance, "preview-dark-appearance.png")?;
-    // 5. Light Overview
+    render_one(cfg.clone(), Page::Overview, Overlay::None, "preview-dark-overview.png")?;
+    render_one(cfg.clone(), Page::Audio, Overlay::None, "preview-dark-audio.png")?;
+    render_one(cfg.clone(), Page::Sensor, Overlay::None, "preview-dark-sensor.png")?;
+    render_one(cfg.clone(), Page::Startup, Overlay::None, "preview-dark-startup.png")?;
+    render_one(cfg.clone(), Page::Overview, Overlay::Appearance, "preview-dark-appearance.png")?;
+
     let mut light = cfg.clone();
     light.theme.apply_preset(1);
-    render_one(&mut cv, light, crate::ui::Page::Overview, crate::ui::Overlay::None, "preview-light-overview.png")?;
-    // 6. Hue Shift (+115°) on Dark
+    render_one(light, Page::Overview, Overlay::None, "preview-light-overview.png")?;
+
     let mut hued = cfg.clone();
     hued.theme.hue_shift = 115;
-    render_one(&mut cv, hued, crate::ui::Page::Overview, crate::ui::Overlay::None, "preview-hue-shift.png")?;
-    // 7. Reduce Transparency opaque fallback
-    let mut solid = cfg;
+    render_one(hued, Page::Overview, Overlay::None, "preview-hue-shift.png")?;
+
+    let mut solid = cfg.clone();
     solid.theme.reduce_transparency = true;
-    render_one(&mut cv, solid, crate::ui::Page::Overview, crate::ui::Overlay::None, "preview-reduce-transparency.png")?;
+    render_one(solid, Page::Overview, Overlay::None, "preview-reduce-transparency.png")?;
+
+    let pop_spec = crate::popup::build_spec(
+        cfg.theme,
+        crate::config::OverrideMode::Auto,
+        "Worn · 8,190",
+        true,
+    );
+    render_popup_preview_png(
+        &dir.join("preview-tray-popup.png"),
+        &pop_spec,
+        scale,
+        Some(crate::popup::Action::Open as i32),
+    )
+    .map_err(|e| e.to_string())?;
 
     Ok(())
 }

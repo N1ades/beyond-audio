@@ -132,7 +132,6 @@ unsafe extern "system" {
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostMessageW(hwnd: H, msg: u32, w: usize, l: isize) -> i32;
-    fn SendMessageW(hwnd: H, msg: u32, w: usize, l: isize) -> isize;
     fn PostQuitMessage(exit: i32);
     fn SetForegroundWindow(hwnd: H) -> i32;
     fn BringWindowToTop(hwnd: H) -> i32;
@@ -691,30 +690,6 @@ impl Tray {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-        }
-    }
-}
-
-const WM_SETICON: u32 = 0x0080;
-const ICON_SMALL: usize = 0;
-const ICON_BIG: usize = 1;
-
-pub fn set_window_icon(handle: *mut std::ffi::c_void) {
-    if handle.is_null() {
-        return;
-    }
-    let hwnd = handle as H;
-    unsafe {
-        let inst = GetModuleHandleW(std::ptr::null());
-        let sm_x = GetSystemMetrics(SM_CXSMICON).max(16);
-        let sm_y = GetSystemMetrics(SM_CYSMICON).max(16);
-        let small = LoadImageW(inst, as_id(1), 1, sm_x, sm_y, 0x8000);
-        if small != 0 {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
-        }
-        let big = LoadImageW(inst, as_id(1), 1, 32, 32, 0x8000);
-        if big != 0 {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
         }
     }
 }

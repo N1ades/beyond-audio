@@ -33,9 +33,9 @@ pub fn draw_overview(
     let right_card = Rect::new(area.x + half_w + gap, area.y, half_w, top_h);
     let chart_card = Rect::new(area.x, area.y + top_h + gap, area.w, area.h - top_h - gap);
 
-    draw_card(cv, p, left_card);
-    draw_card(cv, p, right_card);
-    draw_card(cv, p, chart_card);
+    draw_card(ui, cv, p, left_card, inp);
+    draw_card(ui, cv, p, right_card, inp);
+    draw_card(ui, cv, p, chart_card, inp);
 
     // ── Left Top Card: Headset Presence & Override ──
     let lx = left_card.x + 18.0;
@@ -174,6 +174,7 @@ pub fn draw_overview(
     // Override segmented bar
     let ov_labels = ["Auto", "Force On", "Force Off", "Paused"];
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(lx, left_card.y + top_h - 48.0, lw, 34.0),
@@ -189,6 +190,7 @@ pub fn draw_overview(
     let rw = right_card.w - 36.0;
     cv.text(Font::Semibold, 11.0, rx, right_card.y + 16.0, p.muted, "AUDIO ENDPOINTS");
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(rx + rw - 82.0, right_card.y + 10.0, 82.0, 24.0),
@@ -298,6 +300,7 @@ pub fn draw_overview(
     );
 
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(cx + cw - 282.0, fy, 152.0, 32.0),
@@ -309,6 +312,7 @@ pub fn draw_overview(
         act = UiAction::CalibrateOffHead;
     }
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(cx + cw - 120.0, fy, 120.0, 32.0),
@@ -478,8 +482,8 @@ pub fn draw_audio(
     let half_w = (area.w - gap) * 0.5;
     let left_card = Rect::new(area.x, area.y, half_w, area.h);
     let right_card = Rect::new(area.x + half_w + gap, area.y, half_w, area.h);
-    draw_card(cv, p, left_card);
-    draw_card(cv, p, right_card);
+    draw_card(ui, cv, p, left_card, inp);
+    draw_card(ui, cv, p, right_card, inp);
 
     let mut out_cfg = ui.settings.output.clone();
     let mut out_scroll = ui.out_list_scroll;
@@ -525,6 +529,7 @@ pub fn draw_audio(
 
     // Refresh devices button anchored at bottom-right of right card
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(right_card.x + 18.0, right_card.y + right_card.h - 48.0, right_card.w - 36.0, 32.0),
@@ -562,7 +567,7 @@ fn draw_channel_card(
     cv.text(Font::Semibold, 11.0, x, y, p.muted, heading);
     y += 22.0;
 
-    if draw_toggle(cv, p, Rect::new(x, y, w, 30.0), toggle_label, cfg.enabled, inp) {
+    if draw_toggle(ui, cv, p, Rect::new(x, y, w, 30.0), toggle_label, cfg.enabled, inp) {
         cfg.enabled = !cfg.enabled;
     }
     y += 38.0;
@@ -575,7 +580,7 @@ fn draw_channel_card(
         AudioAction::SwitchDefault => 1,
         AudioAction::Mute => 2,
     };
-    if let Some(idx) = draw_segment(cv, p, Rect::new(x, y, w, 32.0), &actions, cur_seg, inp) {
+    if let Some(idx) = draw_segment(ui, cv, p, Rect::new(x, y, w, 32.0), &actions, cur_seg, inp) {
         cfg.action = match idx {
             0 => AudioAction::DisableDevice,
             1 => AudioAction::SwitchDefault,
@@ -725,7 +730,7 @@ fn draw_channel_card(
                     .map(|d| d.name.as_str())
                     .unwrap_or("Auto (previous default device)")
             };
-            if draw_btn(cv, p, Rect::new(x, y, w, 32.0), cur_fb_name, false, false, inp) {
+            if draw_btn(ui, cv, p, Rect::new(x, y, w, 32.0), cur_fb_name, false, false, inp) {
                 if non_target.is_empty() {
                     cfg.fallback_id.clear();
                 } else if cfg.fallback_id.is_empty() {
@@ -742,6 +747,7 @@ fn draw_channel_card(
             }
             y += 40.0;
             if draw_toggle(
+                ui,
                 cv,
                 p,
                 Rect::new(x, y, w, 28.0),
@@ -753,6 +759,7 @@ fn draw_channel_card(
             }
             y += 32.0;
             if draw_toggle(
+                ui,
                 cv,
                 p,
                 Rect::new(x, y, w, 28.0),
@@ -779,7 +786,7 @@ fn draw_channel_card(
                     .map(|d| d.name.as_str())
                     .unwrap_or("Auto (Windows / previous default)")
             };
-            if draw_btn(cv, p, Rect::new(x, y, w, 32.0), cur_fb_name, false, false, inp) {
+            if draw_btn(ui, cv, p, Rect::new(x, y, w, 32.0), cur_fb_name, false, false, inp) {
                 if non_target.is_empty() {
                     cfg.fallback_id.clear();
                 } else if cfg.fallback_id.is_empty() {
@@ -796,6 +803,7 @@ fn draw_channel_card(
             }
             y += 40.0;
             if draw_toggle(
+                ui,
                 cv,
                 p,
                 Rect::new(x, y, w, 28.0),
@@ -807,6 +815,7 @@ fn draw_channel_card(
             }
             y += 32.0;
             if draw_toggle(
+                ui,
                 cv,
                 p,
                 Rect::new(x, y, w, 28.0),
@@ -852,8 +861,8 @@ pub fn draw_sensor(
     let half_w = (area.w - gap) * 0.5;
     let left_card = Rect::new(area.x, area.y, half_w, area.h);
     let right_card = Rect::new(area.x + half_w + gap, area.y, half_w, area.h);
-    draw_card(cv, p, left_card);
-    draw_card(cv, p, right_card);
+    draw_card(ui, cv, p, left_card, inp);
+    draw_card(ui, cv, p, right_card, inp);
 
     // ── Left Card: Sensor Source & Calibration ──
     let lx = left_card.x + 18.0;
@@ -864,6 +873,7 @@ pub fn draw_sensor(
     y += 18.0;
     let sources = ["Auto", "Direct HID", "SteamVR"];
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(lx, y, lw, 32.0),
@@ -919,6 +929,7 @@ pub fn draw_sensor(
     cv.text(Font::Semibold, 11.0, lx, y, p.muted, "THRESHOLD MODE");
     y += 18.0;
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(lx, y, lw, 32.0),
@@ -1024,10 +1035,10 @@ pub fn draw_sensor(
 
     let btn_y = left_card.y + left_card.h - 48.0;
     let bw = (lw - 10.0) * 0.5;
-    if draw_btn(cv, p, Rect::new(lx, btn_y, bw, 32.0), "Calibrate Off-Head", true, false, inp) {
+    if draw_btn(ui, cv, p, Rect::new(lx, btn_y, bw, 32.0), "Calibrate Off-Head", true, false, inp) {
         act = UiAction::CalibrateOffHead;
     }
-    if draw_btn(cv, p, Rect::new(lx + bw + 10.0, btn_y, bw, 32.0), "Reset Factory", false, false, inp) {
+    if draw_btn(ui, cv, p, Rect::new(lx + bw + 10.0, btn_y, bw, 32.0), "Reset Factory", false, false, inp) {
         act = UiAction::ResetFactoryThreshold;
     }
 
@@ -1090,6 +1101,7 @@ pub fn draw_sensor(
     cv.text(Font::Semibold, 11.0, rx, ry, p.muted, "WHEN SENSOR DISCONNECTED");
     ry += 18.0;
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(rx, ry, rw, 32.0),
@@ -1102,6 +1114,7 @@ pub fn draw_sensor(
     ry += 44.0;
 
     if draw_toggle(
+        ui,
         cv,
         p,
         Rect::new(rx, ry, rw, 28.0),
@@ -1179,8 +1192,8 @@ pub fn draw_log(
     let top_h = 68.0;
     let top_card = Rect::new(area.x, area.y, area.w, top_h);
     let log_card = Rect::new(area.x, area.y + top_h + 14.0, area.w, area.h - top_h - 14.0);
-    draw_card(cv, p, top_card);
-    draw_card(cv, p, log_card);
+    draw_card(ui, cv, p, top_card, inp);
+    draw_card(ui, cv, p, log_card, inp);
 
     let tx = top_card.x + 18.0;
     let tw = top_card.w - 36.0;
@@ -1205,6 +1218,7 @@ pub fn draw_log(
         false,
     );
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(tx + tw - 246.0, top_card.y + 18.0, 146.0, 32.0),
@@ -1216,6 +1230,7 @@ pub fn draw_log(
         act = UiAction::CopyDiagnostics;
     }
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(tx + tw - 90.0, top_card.y + 18.0, 90.0, 32.0),
@@ -1312,8 +1327,8 @@ pub fn draw_startup(
     let half_w = (area.w - gap) * 0.5;
     let left_card = Rect::new(area.x, area.y, half_w, area.h);
     let right_card = Rect::new(area.x + half_w + gap, area.y, half_w, area.h);
-    draw_card(cv, p, left_card);
-    draw_card(cv, p, right_card);
+    draw_card(ui, cv, p, left_card, inp);
+    draw_card(ui, cv, p, right_card, inp);
 
     // ── Left Card: Auto-Start (Windows Login + SteamVR) ──
     let lx = left_card.x + 18.0;
@@ -1333,6 +1348,7 @@ pub fn draw_startup(
     draw_pill_badge(cv, p, Rect::new(lx + lw - 76.0, left_card.y + 12.0, 76.0, 20.0), win_col, win_badge);
 
     if draw_toggle(
+        ui,
         cv,
         p,
         Rect::new(lx, y, lw, 32.0),
@@ -1361,7 +1377,7 @@ pub fn draw_startup(
         Startup::Unavailable => "Start with SteamVR (not detected)",
         _ => "Start with SteamVR (.vrmanifest)",
     };
-    if draw_toggle(cv, p, Rect::new(lx, y, lw, 32.0), svr_lbl, svr_on, inp) {
+    if draw_toggle(ui, cv, p, Rect::new(lx, y, lw, 32.0), svr_lbl, svr_on, inp) {
         act = UiAction::ToggleSteamVrStartup;
     }
     y += 34.0;
@@ -1379,6 +1395,7 @@ pub fn draw_startup(
     y += 16.0;
 
     if draw_toggle(
+        ui,
         cv,
         p,
         Rect::new(lx, y, lw, 32.0),
@@ -1430,10 +1447,10 @@ pub fn draw_startup(
 
     let btn_y = left_card.y + left_card.h - 48.0;
     let bw = (lw - 10.0) * 0.5;
-    if draw_btn(cv, p, Rect::new(lx, btn_y, bw, 32.0), "Open Settings Folder", false, false, inp) {
+    if draw_btn(ui, cv, p, Rect::new(lx, btn_y, bw, 32.0), "Open Settings Folder", false, false, inp) {
         act = UiAction::OpenSettingsFolder;
     }
-    if draw_btn(cv, p, Rect::new(lx + bw + 10.0, btn_y, bw, 32.0), "Copy EXE Path", false, false, inp) {
+    if draw_btn(ui, cv, p, Rect::new(lx + bw + 10.0, btn_y, bw, 32.0), "Copy EXE Path", false, false, inp) {
         act = UiAction::CopyExePath;
     }
 
@@ -1446,6 +1463,7 @@ pub fn draw_startup(
     ry += 24.0;
 
     if draw_toggle(
+        ui,
         cv,
         p,
         Rect::new(rx, ry, rw, 32.0),
@@ -1491,10 +1509,11 @@ pub fn draw_startup(
     let rbtn_y = right_card.y + right_card.h - 48.0;
     let armed = ui.confirm_quit_until.is_some_and(|t| inp.now < t);
     let quit_lbl = if armed { "Confirm Quit?" } else { "Quit Beyond Audio" };
-    if draw_btn(cv, p, Rect::new(rx, rbtn_y, (rw - 10.0) * 0.5, 32.0), "Restore Audio Now", false, false, inp) {
+    if draw_btn(ui, cv, p, Rect::new(rx, rbtn_y, (rw - 10.0) * 0.5, 32.0), "Restore Audio Now", false, false, inp) {
         act = UiAction::RestoreAudioNow;
     }
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(rx + (rw - 10.0) * 0.5 + 10.0, rbtn_y, (rw - 10.0) * 0.5, 32.0),

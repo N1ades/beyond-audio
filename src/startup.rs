@@ -4,6 +4,7 @@
 
 use crate::config;
 use crate::json::Json;
+use liquid_glass_win::tray::startup::StartupRegistry;
 use std::env;
 use std::ffi::{CString, c_char, c_void};
 use std::fs;
@@ -13,39 +14,50 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const SYNCHRONIZE: u32 = 0x0010_0000;
-const WAIT_TIMEOUT: u32 = 258;
+pub use liquid_glass_win::tray::startup::{
+    ProcessWatch, current_exe_display, format_local_hms, local_utc_offset_secs, now_unix_secs,
+    trim_working_set,
+};
+
+const STARTUP_REG: StartupRegistry<'static> = StartupRegistry::new("BeyondAudio", "--background");
+const STEAMVR_APP_KEY: &str = "nyades.beyond-audio";
 const HKEY_CURRENT_USER: isize = -2147483647_i32 as isize;
 const KEY_READ: u32 = 0x20019;
-const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
-const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const VALUE_NAME: &str = "BeyondAudio";
-const STEAMVR_APP_KEY: &str = "nyades.beyond-audio";
 
 type Handle = *mut c_void;
 
-#[repr(C)]
-struct SystemTimeWin {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    millis: u16,
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        key: isize,
+        subkey: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        key: isize,
+        name: *const u16,
+        reserved: *const u32,
+        ty: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(key: isize) -> i32;
 }
 
-#[repr(C)]
-struct TimeZoneInfo {
-    bias: i32,
-    standard_name: [u16; 32],
-    standard_date: SystemTimeWin,
-    standard_bias: i32,
-    daylight_name: [u16; 32],
-    daylight_date: SystemTimeWin,
-    daylight_bias: i32,
+struct KeyGuard(isize);
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
 }
 
 #[repr(C)]
@@ -75,74 +87,9 @@ unsafe extern "system" {
         len_b: i32,
         ignore_case: i32,
     ) -> i32;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-    fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
-    fn GetTimeZoneInformation(info: *mut TimeZoneInfo) -> u32;
-    fn GetCurrentProcess() -> Handle;
-    fn SetProcessWorkingSetSize(process: Handle, min: usize, max: usize) -> i32;
     fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
     fn GetProcAddress(module: Handle, name: *const c_char) -> *const c_void;
     fn FreeLibrary(module: Handle) -> i32;
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn RegOpenKeyExW(
-        key: isize,
-        subkey: *const u16,
-        options: u32,
-        access: u32,
-        result: *mut isize,
-    ) -> i32;
-    fn RegCreateKeyExW(
-        key: isize,
-        subkey: *const u16,
-        reserved: u32,
-        class: *const u16,
-        options: u32,
-        access: u32,
-        security: *const c_void,
-        result: *mut isize,
-        disposition: *mut u32,
-    ) -> i32;
-    fn RegQueryValueExW(
-        key: isize,
-        name: *const u16,
-        reserved: *const u32,
-        ty: *mut u32,
-        data: *mut u8,
-        len: *mut u32,
-    ) -> i32;
-    fn RegSetValueExW(
-        key: isize,
-        name: *const u16,
-        reserved: u32,
-        ty: u32,
-        data: *const u8,
-        len: u32,
-    ) -> i32;
-    fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
-    fn RegCloseKey(key: isize) -> i32;
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
-pub struct ProcessWatch(OwnedHandle);
-
-impl ProcessWatch {
-    pub fn for_pid(pid: u32) -> io::Result<Self> {
-        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-        if handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
-    }
-
-    pub fn exited(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) != WAIT_TIMEOUT }
-    }
 }
 
 fn session_id(pid: u32) -> Option<u32> {
@@ -179,174 +126,24 @@ pub fn process_id(name: &str) -> Option<u32> {
     None
 }
 
-pub fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
-
-pub fn local_utc_offset_secs() -> i64 {
-    let mut info: TimeZoneInfo = unsafe { std::mem::zeroed() };
-    let mode = unsafe { GetTimeZoneInformation(&mut info) };
-    let bias_mins = match mode {
-        1 => info.bias + info.standard_bias,
-        2 => info.bias + info.daylight_bias,
-        _ => info.bias,
-    };
-    -(bias_mins as i64) * 60
-}
-
-pub fn format_local_hms(epoch_secs: u64, offset_secs: i64) -> String {
-    let shifted = (epoch_secs as i64 + offset_secs).rem_euclid(86_400) as u64;
-    let h = shifted / 3600;
-    let m = (shifted % 3600) / 60;
-    let s = shifted % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
-pub fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-// ── Windows Registry Startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) ──
-
-struct KeyGuard(isize);
-impl Drop for KeyGuard {
-    fn drop(&mut self) {
-        unsafe {
-            RegCloseKey(self.0);
-        }
-    }
-}
-
-pub fn current_exe_display() -> String {
-    env::current_exe()
-        .map(|p| {
-            let s = p.to_string_lossy().into_owned();
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
-        })
-        .unwrap_or_default()
-}
-
 pub fn expected_command() -> Result<String, String> {
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    let raw = exe.to_string_lossy();
-    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    Ok(format!("\"{clean}\" --background"))
+    STARTUP_REG.expected_command().map_err(|e| e.to_string())
 }
 
 pub fn registered_command() -> Option<String> {
-    let subkey = wide(RUN_SUBKEY);
-    let mut hkey: isize = 0;
-    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if rc != 0 {
-        return None;
-    }
-    let _guard = KeyGuard(hkey);
-    let name = wide(VALUE_NAME);
-    let mut ty = 0u32;
-    let mut len = 0u32;
-    let rc = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name.as_ptr(),
-            std::ptr::null(),
-            &mut ty,
-            std::ptr::null_mut(),
-            &mut len,
-        )
-    };
-    if rc != 0 || ty != REG_SZ || len < 2 {
-        return None;
-    }
-    let mut buf = vec![0u8; len as usize];
-    let rc = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name.as_ptr(),
-            std::ptr::null(),
-            &mut ty,
-            buf.as_mut_ptr(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let u16s: Vec<u16> = buf
-        .as_chunks::<2>().0.iter()
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&w| w != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&u16s))
+    STARTUP_REG.registered_command()
 }
 
 pub fn status() -> Result<bool, String> {
-    let Some(current) = registered_command() else {
-        return Ok(false);
-    };
-    let expected = expected_command()?;
-    Ok(current.eq_ignore_ascii_case(&expected))
+    STARTUP_REG.status().map_err(|e| e.to_string())
 }
 
 pub fn register() -> Result<(), String> {
-    let subkey = wide(RUN_SUBKEY);
-    let mut hkey: isize = 0;
-    let mut disp = 0u32;
-    let rc = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &mut hkey,
-            &mut disp,
-        )
-    };
-    if rc != 0 {
-        return Err(format!("RegCreateKeyExW failed ({rc})"));
-    }
-    let _guard = KeyGuard(hkey);
-    let name = wide(VALUE_NAME);
-    let cmd = wide(&expected_command()?);
-    let bytes: Vec<u8> = cmd.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let rc = unsafe {
-        RegSetValueExW(
-            hkey,
-            name.as_ptr(),
-            0,
-            REG_SZ,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-        )
-    };
-    if rc != 0 {
-        return Err(format!("RegSetValueExW failed ({rc})"));
-    }
-    Ok(())
+    STARTUP_REG.register().map_err(|e| e.to_string())
 }
 
 pub fn unregister() -> Result<(), String> {
-    let subkey = wide(RUN_SUBKEY);
-    let mut hkey: isize = 0;
-    let rc =
-        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
-    if rc != 0 {
-        return Ok(());
-    }
-    let _guard = KeyGuard(hkey);
-    let name = wide(VALUE_NAME);
-    let rc = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
-    if rc != 0 && rc != 2 {
-        return Err(format!("RegDeleteValueW failed ({rc})"));
-    }
-    Ok(())
+    STARTUP_REG.unregister().map_err(|e| e.to_string())
 }
 
 // ── SteamVR Auto-Launch (.vrmanifest: OpenVR live when running, offline config fallback) ──
