@@ -117,8 +117,8 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "liquid-glass-win"
-version = "0.1.1"
-source = "git+https://github.com/N1ades/liquid-glass-win.git?tag=v0.1.1#5e1450a522bbd595130b7a746c0dce73b86e4044"
+version = "0.1.2"
+source = "git+https://github.com/N1ades/liquid-glass-win.git?tag=v0.1.2#9a602f07ee9243e94bfd6a4c31658a725391a61e"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -129,8 +129,8 @@ dependencies = [
 
 [[package]]
 name = "liquid-glass-win-build"
-version = "0.1.1"
-source = "git+https://github.com/N1ades/liquid-glass-win.git?tag=v0.1.1#5e1450a522bbd595130b7a746c0dce73b86e4044"
+version = "0.1.2"
+source = "git+https://github.com/N1ades/liquid-glass-win.git?tag=v0.1.2#9a602f07ee9243e94bfd6a4c31658a725391a61e"
 
 [[package]]
 name = "lock_api"
